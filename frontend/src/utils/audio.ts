@@ -23,12 +23,17 @@ interface SpeechRecognitionLike {
   stop: () => void;
 }
 
+export const MIC_SILENCE_STOP_MS = 1500;
+export const MIC_MAX_DURATION_MS = 30_000;
+
 export class KioskAudioController {
   private audioCtx: AudioContext | null = null;
   private micStream: MediaStream | null = null;
   private rafId: number | null = null;
   private activeSource: AudioBufferSourceNode | null = null;
   private recognition: SpeechRecognitionLike | null = null;
+  private micMaxTimer: number | null = null;
+  private micEndCallback: (() => void) | null = null;
   private levelMV: MotionValue<number>;
   private levelRef?: { current: number };
   private analyserRef?: { current: AnalyserNode | null };
@@ -274,8 +279,18 @@ export class KioskAudioController {
     onEnd?: () => void
   ): Promise<void> {
     this.stopListening();
+    this.micEndCallback = onEnd || null;
+    const startedAt = performance.now();
+    let lastSoundAt = startedAt;
+    let heardSpeech = false;
 
-    // Start mic analyser for live RMS ripples
+    this.micMaxTimer = window.setTimeout(() => {
+      const cb = this.micEndCallback;
+      this.stopListening();
+      cb?.();
+    }, MIC_MAX_DURATION_MS);
+
+    // Start mic analyser for live RMS ripples + 1.5s silence stop
     try {
       if (navigator.mediaDevices?.getUserMedia) {
         this.micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -296,6 +311,16 @@ export class KioskAudioController {
           const rms = Math.min(1, Math.sqrt(sum / data.length) * 4);
           this.smoothed = this.smoothed * 0.7 + rms * 0.3;
           this.setLevel(this.smoothed);
+          const now = performance.now();
+          if (rms > 0.04) {
+            heardSpeech = true;
+            lastSoundAt = now;
+          } else if (heardSpeech && now - lastSoundAt >= MIC_SILENCE_STOP_MS) {
+            const cb = this.micEndCallback;
+            this.stopListening();
+            cb?.();
+            return;
+          }
           this.rafId = requestAnimationFrame(tick);
         };
         this.rafId = requestAnimationFrame(tick);
@@ -343,6 +368,11 @@ export class KioskAudioController {
   }
 
   stopListening() {
+    if (this.micMaxTimer !== null) {
+      window.clearTimeout(this.micMaxTimer);
+      this.micMaxTimer = null;
+    }
+    this.micEndCallback = null;
     if (this.recognition) {
       try {
         this.recognition.stop();

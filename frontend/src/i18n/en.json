@@ -96,5 +96,17 @@
   "ageGroupAria": "Age range options",
   "genderGroupAria": "Gender options",
   "docPrefGroupAria": "Doctor preference options",
-  "chiefComplaintOpen": "What brings you in today? Please share your main concern."
+  "chiefComplaintOpen": "What brings you in today? Please share your main concern.",
+  "tokenHandoffHeading": "Your Queue Token",
+  "tokenReassurance": "Please proceed to the waiting area. Your details have been sent to the doctor.",
+  "tokenPrefFemale": "Doctor preference noted: Female doctor",
+  "tokenPrefMale": "Doctor preference noted: Male doctor",
+  "tokenPrefAny": "Doctor preference noted: No preference",
+  "pauseCountdown": "Pause",
+  "resumeCountdown": "Resume",
+  "pausedCapReached": "Max pause reached",
+  "networkRetryMessage": "Connection interrupted. Your answers are saved on this screen.",
+  "retryButton": "Retry",
+  "offlineNotice": "You appear to be offline. Waiting for connection…",
+  "micStopButton": "Stop"
 }

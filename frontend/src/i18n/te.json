@@ -96,5 +96,17 @@
   "ageGroupAria": "వయస్సు శ్రేణి ఎంపికలు",
   "genderGroupAria": "లింగ ఎంపికలు",
   "docPrefGroupAria": "డాక్టర్ ప్రాధాన్యత ఎంపికలు",
-  "chiefComplaintOpen": "ఈరోజు మీకు ఏ ప్రధాన సమస్య ఉంది?"
+  "chiefComplaintOpen": "ఈరోజు మీకు ఏ ప్రధాన సమస్య ఉంది?",
+  "tokenHandoffHeading": "మీ క్యూ టోకెన్",
+  "tokenReassurance": "దయచేసి వేచి ఉండే ప్రదేశానికి వెళ్లండి. మీ వివరాలు డాక్టర్‌కు పంపబడ్డాయి.",
+  "tokenPrefFemale": "డాక్టర్ ప్రాధాన్యత నమోదైంది: మహిళా డాక్టర్",
+  "tokenPrefMale": "డాక్టర్ ప్రాధాన్యత నమోదైంది: పురుష డాక్టర్",
+  "tokenPrefAny": "డాక్టర్ ప్రాధాన్యత నమోదైంది: ప్రాధాన్యత లేదు",
+  "pauseCountdown": "ఆపు",
+  "resumeCountdown": "కొనసాగించు",
+  "pausedCapReached": "గరిష్ట విరామం ముగిసింది",
+  "networkRetryMessage": "నెట్‌వర్క్ అంతరాయం కలిగింది. మీ సమాధానాలు ఈ స్క్రీన్‌పై ఉన్నాయి.",
+  "retryButton": "మళ్ళీ ప్రయత్నించండి",
+  "offlineNotice": "ఆఫ్‌లైన్‌లో ఉన్నారు. కనెక్షన్ కోసం వేచి ఉంది…",
+  "micStopButton": "ఆపు"
 }

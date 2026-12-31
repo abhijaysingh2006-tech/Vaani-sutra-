@@ -1,14 +1,19 @@
 import asyncio
 import hashlib
 import json
+import logging
 import random
 import sqlite3
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+logger = logging.getLogger("vaani_sutra")
+
 import httpx
 
+from app.ayush_codebook import load_ayush_codebook
 from app.clinical_logic import (
     enrich_ocr_items_with_ids,
     mark_provenance_edited,
@@ -17,6 +22,8 @@ from app.clinical_logic import (
 from app.config import get_settings
 from app.schemas import (
     ClinicalMode,
+    DualCodeRef,
+    DualCodeResolved,
     IntakeStage,
     InterviewStage,
     LanguageCode,
@@ -27,7 +34,9 @@ from app.schemas import (
     SessionStatus,
     StructuredSummary,
     UnresolvedQuestion,
+    VitalsData,
 )
+from app.vital_rules import evaluate_vital_red_flags
 
 
 def _utc_now() -> datetime:
@@ -72,6 +81,13 @@ def compute_content_hash(
     acknowledged_at: Optional[str] = None,
     version: Optional[int] = None,
     approved_at: Optional[str] = None,
+    signed_by_name: Optional[str] = None,
+    signed_by_hpr_id: Optional[str] = None,
+    dual_codes: Optional[list[dict[str, Any]]] = None,
+    codebook_version: Optional[str] = None,
+    abha_address: Optional[str] = None,
+    vitals: Optional[dict[str, Any]] = None,
+    vital_flags: Optional[list[dict[str, Any]]] = None,
 ) -> str:
     verified_docs = []
     for doc in ocr.documents:
@@ -84,6 +100,12 @@ def compute_content_hash(
             "summary": summary.model_dump(),
             "verified_ocr": verified_docs,
             "acknowledgements": {"acknowledged_by": acknowledged_by, "acknowledged_at": acknowledged_at},
+            "signer": {"signed_by_name": signed_by_name, "signed_by_hpr_id": signed_by_hpr_id},
+            "dual_codes": dual_codes or [],
+            "codebook_version": codebook_version,
+            "abha_address": abha_address,
+            "vitals": vitals,
+            "vital_flags": vital_flags or [],
             "version": version,
             "approved_at": approved_at,
         },
@@ -134,13 +156,40 @@ class SessionStore:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=5.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA secure_delete=ON;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         return conn
 
+    def _wal_checkpoint(self) -> tuple[int, int, int]:
+        if self.db_path == ":memory:":
+            return (0, 0, 0)
+        conn = self._connect()
+        try:
+            row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+            busy = int(row[0]) if row else 0
+            if busy == 1:
+                logger.warning("SQLite wal_checkpoint(TRUNCATE) reported busy=1; retrying shortly.")
+                conn.close()
+                time.sleep(0.05)
+                conn = self._connect()
+                row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+                busy = int(row[0]) if row else 0
+                if busy == 1:
+                    logger.warning("SQLite wal_checkpoint(TRUNCATE) still busy=1 after retry.")
+            return (int(row[0]), int(row[1]), int(row[2])) if row else (0, 0, 0)
+        finally:
+            conn.close()
+
     def _init_sqlite(self) -> None:
-        with self._connect() as conn:
+        conn = self._connect()
+        try:
+            if self.db_path != ":memory:":
+                jm_row = conn.execute("PRAGMA journal_mode=WAL;").fetchone()
+                jm_val = str(jm_row[0]).lower() if jm_row else ""
+                if jm_val != "wal":
+                    logger.warning("SQLite journal_mode is '%s' instead of 'wal' (path=%s).", jm_val, self.db_path)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS sessions (
@@ -173,6 +222,13 @@ class SessionStore:
                     updated_at TEXT NOT NULL,
                     approved_by TEXT,
                     approved_at TEXT,
+                    signed_by_name TEXT,
+                    signed_by_hpr_id TEXT,
+                    dual_codes_json TEXT NOT NULL DEFAULT '[]',
+                    codebook_version TEXT,
+                    abha_address TEXT,
+                    vitals_json TEXT,
+                    vital_flags_json TEXT NOT NULL DEFAULT '[]',
                     content_hash TEXT,
                     fhir_bundle_id TEXT,
                     fhir_bundle_json TEXT,
@@ -207,6 +263,13 @@ class SessionStore:
                 ("patient_gender", "TEXT"),
                 ("doctor_preference", "TEXT"),
                 ("intake_stage", "TEXT"),
+                ("signed_by_name", "TEXT"),
+                ("signed_by_hpr_id", "TEXT"),
+                ("dual_codes_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("codebook_version", "TEXT"),
+                ("abha_address", "TEXT"),
+                ("vitals_json", "TEXT"),
+                ("vital_flags_json", "TEXT NOT NULL DEFAULT '[]'"),
             ]
             for col_name, col_def in migrations:
                 if col_name not in existing_cols:
@@ -224,15 +287,99 @@ class SessionStore:
                     (_generate_token("P", 5), dr["id"]),
                 )
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token);")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS request_ledger (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    client_request_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    ref_ids_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(session_id, client_request_id)
+                );
+                """
+            )
             conn.commit()
+        finally:
+            conn.close()
 
     def purge_expired(self, retention_hours: Optional[int] = None) -> int:
         hours = retention_hours if retention_hours is not None else get_settings().retention_hours
         cutoff = (_utc_now() - timedelta(hours=hours)).isoformat()
-        with self._connect() as conn:
+        ledger_cutoff = (_utc_now() - timedelta(minutes=15)).isoformat()
+        conn = self._connect()
+        try:
+            conn.execute("DELETE FROM request_ledger WHERE created_at < ?", (ledger_cutoff,))
             cur = conn.execute("DELETE FROM sessions WHERE created_at < ?", (cutoff,))
             conn.commit()
-            return cur.rowcount
+            deleted = cur.rowcount
+        finally:
+            conn.close()
+        self._wal_checkpoint()
+        return deleted
+
+    def get_ledger_entry(self, session_id: str, client_request_id: str) -> Optional[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT kind, ref_ids_json, created_at FROM request_ledger WHERE session_id = ? AND client_request_id = ?",
+                (session_id, client_request_id),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "kind": row["kind"],
+                "ref_ids": json.loads(row["ref_ids_json"] or "{}"),
+                "created_at": row["created_at"],
+            }
+        finally:
+            conn.close()
+
+    def save_ledger_entry(
+        self,
+        session_id: str,
+        client_request_id: str,
+        kind: str,
+        ref_ids: dict[str, Any],
+    ) -> None:
+        now = _utc_iso()
+        ledger_cutoff = (_utc_now() - timedelta(minutes=15)).isoformat()
+        conn = self._connect()
+        try:
+            conn.execute("DELETE FROM request_ledger WHERE created_at < ?", (ledger_cutoff,))
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO request_ledger (session_id, client_request_id, kind, ref_ids_json, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (session_id, client_request_id, kind, json.dumps(ref_ids, ensure_ascii=False), now),
+            )
+            # Keep at most 20 rows per session
+            conn.execute(
+                """
+                DELETE FROM request_ledger
+                WHERE session_id = ? AND id NOT IN (
+                    SELECT id FROM request_ledger WHERE session_id = ? ORDER BY id DESC LIMIT 20
+                )
+                """,
+                (session_id, session_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def purge_expired_ledger(self, minutes: int = 15) -> int:
+        cutoff = (_utc_now() - timedelta(minutes=minutes)).isoformat()
+        conn = self._connect()
+        try:
+            cur = conn.execute("DELETE FROM request_ledger WHERE created_at < ?", (cutoff,))
+            conn.commit()
+            deleted = cur.rowcount
+        finally:
+            conn.close()
+        self._wal_checkpoint()
+        return deleted
 
     def _row_to_session(self, row: sqlite3.Row) -> SessionOut:
         summary_data = json.loads(row["summary_json"] or "{}")
@@ -272,6 +419,30 @@ class SessionStore:
             updated_at=row["updated_at"],
             approved_by=row["approved_by"],
             approved_at=row["approved_at"],
+            signed_by_name=row["signed_by_name"] if "signed_by_name" in row.keys() else row["approved_by"],
+            signed_by_hpr_id=row["signed_by_hpr_id"] if "signed_by_hpr_id" in row.keys() else None,
+            dual_codes_json=[
+                DualCodeRef.model_validate(item)
+                for item in json.loads(
+                    (row["dual_codes_json"] if "dual_codes_json" in row.keys() else "[]") or "[]"
+                )
+            ],
+            dual_codes_resolved=[
+                DualCodeResolved.model_validate(item)
+                for item in load_ayush_codebook().resolve_items(
+                    json.loads((row["dual_codes_json"] if "dual_codes_json" in row.keys() else "[]") or "[]")
+                )
+            ],
+            codebook_version=row["codebook_version"] if "codebook_version" in row.keys() else None,
+            abha_address=row["abha_address"] if "abha_address" in row.keys() else None,
+            vitals_json=(
+                VitalsData.model_validate(json.loads(row["vitals_json"]))
+                if ("vitals_json" in row.keys() and row["vitals_json"])
+                else None
+            ),
+            vital_flags_json=json.loads(
+                (row["vital_flags_json"] if "vital_flags_json" in row.keys() else "[]") or "[]"
+            ),
             turn_count=row["turn_count"],
             content_hash=row["content_hash"],
             fhir_bundle_id=row["fhir_bundle_id"],
@@ -721,6 +892,10 @@ class SessionStore:
         ocr: Optional[OcrResponse] = None,
         red_flag: Optional[bool] = None,
         red_flag_reason: Optional[str] = None,
+        dual_codes: Optional[list[dict[str, Any]]] = None,
+        abha_address: Optional[str] = None,
+        abha_address_set: bool = False,
+        vitals: Optional[dict[str, Any]] = None,
     ) -> SessionOut:
         now = _utc_iso()
         with self._connect() as conn:
@@ -742,12 +917,79 @@ class SessionStore:
             new_ocr = ocr.model_dump_json() if ocr is not None else row["ocr_json"]
             new_rf = (1 if red_flag else 0) if red_flag is not None else row["red_flag"]
             new_rf_reason = red_flag_reason if red_flag_reason is not None else row["red_flag_reason"]
+            new_rf_at = row["red_flag_at"] if "red_flag_at" in row.keys() else None
+            new_ack_by = row["acknowledged_by"]
+            new_ack_at = row["acknowledged_at"]
+            new_dual_codes = (
+                json.dumps(dual_codes, ensure_ascii=False)
+                if dual_codes is not None
+                else (row["dual_codes_json"] if "dual_codes_json" in row.keys() else "[]")
+            )
+            new_abha = (
+                abha_address
+                if abha_address_set
+                else (row["abha_address"] if "abha_address" in row.keys() else None)
+            )
+            new_vitals_json = row["vitals_json"] if "vitals_json" in row.keys() else None
+            vital_flags = json.loads((row["vital_flags_json"] if "vital_flags_json" in row.keys() else "[]") or "[]")
+
+            if vitals is not None:
+                vitals_payload = dict(vitals)
+                vitals_payload["recorded_at"] = now
+                new_vitals_json = json.dumps(vitals_payload, ensure_ascii=False)
+
+                triggered, _adult = evaluate_vital_red_flags(
+                    vitals_payload, row["patient_age"] if "patient_age" in row.keys() else None
+                )
+                triggered_ids = {t["rule_id"] for t in triggered}
+                still_active_ids: set[str] = set()
+                for vf in vital_flags:
+                    if vf.get("status") == "active":
+                        if vf.get("rule_id") not in triggered_ids:
+                            vf["status"] = "resolved"
+                            vf["resolved_at"] = now
+                        else:
+                            still_active_ids.add(str(vf.get("rule_id")))
+
+                newly_opened = False
+                for t in triggered:
+                    if t["rule_id"] not in still_active_ids:
+                        vital_flags.append({
+                            "source": "vitals",
+                            "rule_id": t["rule_id"],
+                            "rule_version": t["rule_version"],
+                            "reason": t["reason"],
+                            "status": "active",
+                            "triggered_at": now,
+                        })
+                        newly_opened = True
+
+                active_vital_flags = [vf for vf in vital_flags if vf.get("status") == "active"]
+                triage_audit = json.loads(row["triage_audit_json"] or "[]")
+                has_symptom_rf = any(bool(a.get("final_flag")) for a in triage_audit)
+
+                if active_vital_flags:
+                    new_rf = 1
+                    new_rf_at = new_rf_at or now
+                    if not new_rf_reason or any(vf["reason"] == new_rf_reason for vf in vital_flags):
+                        new_rf_reason = active_vital_flags[0]["reason"]
+                    if newly_opened:
+                        new_ack_by = None
+                        new_ack_at = None
+                elif not has_symptom_rf:
+                    new_rf = 0
+                    new_rf_reason = None
+
+            new_vital_flags_json = json.dumps(vital_flags, ensure_ascii=False)
 
             conn.execute(
                 """
                 UPDATE sessions
                 SET status = ?, summary_json = ?, ocr_json = ?, provenance_json = ?,
-                    red_flag = ?, red_flag_reason = ?,
+                    red_flag = ?, red_flag_reason = ?, red_flag_at = ?,
+                    acknowledged_by = ?, acknowledged_at = ?,
+                    dual_codes_json = ?, abha_address = ?,
+                    vitals_json = ?, vital_flags_json = ?,
                     version = version + 1, updated_at = ?
                 WHERE id = ? AND version = ?
                 """,
@@ -758,6 +1000,13 @@ class SessionStore:
                     json.dumps(prov_store, ensure_ascii=False),
                     new_rf,
                     new_rf_reason,
+                    new_rf_at,
+                    new_ack_by,
+                    new_ack_at,
+                    new_dual_codes,
+                    new_abha,
+                    new_vitals_json,
+                    new_vital_flags_json,
                     now,
                     session_id,
                     expected_version,
@@ -794,8 +1043,21 @@ class SessionStore:
         self._sync_supabase_upsert(session)
         return session
 
-    def approve_session(self, session_id: str, doctor_name: str, expected_version: Optional[int] = None) -> SessionOut:
+    def approve_session(
+        self,
+        session_id: str,
+        doctor_name: Optional[str] = None,
+        expected_version: Optional[int] = None,
+        *,
+        signer_name: Optional[str] = None,
+        signer_hpr_id: Optional[str] = None,
+        require_signer_name: bool = False,
+    ) -> SessionOut:
         now = _utc_iso()
+        resolved_name = (
+            signer_name.strip() if signer_name and signer_name.strip() else (doctor_name.strip() if doctor_name and doctor_name.strip() else None)
+        )
+        resolved_hpr = signer_hpr_id.strip() if signer_hpr_id and signer_hpr_id.strip() else None
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
             if not row:
@@ -809,14 +1071,22 @@ class SessionStore:
             ocr = sort_ocr_documents(OcrResponse.model_validate_json(row["ocr_json"]))
 
             blockers: list[dict[str, str]] = []
+            if require_signer_name and not resolved_name:
+                blockers.append({"type": "signer_name_missing", "id": "signer_name"})
             if bool(row["red_flag"]) and not row["acknowledged_by"]:
                 triage_audit = json.loads(row["triage_audit_json"] or "[]")
+                vital_flags = json.loads((row["vital_flags_json"] if "vital_flags_json" in row.keys() else "[]") or "[]")
                 rule_id = "RED_FLAG"
-                for entry in reversed(triage_audit):
-                    ids = entry.get("matched_rule_ids") or []
-                    if ids:
-                        rule_id = str(ids[0])
+                for vf in reversed(vital_flags):
+                    if vf.get("status") == "active" and vf.get("rule_id"):
+                        rule_id = str(vf["rule_id"])
                         break
+                if rule_id == "RED_FLAG":
+                    for entry in reversed(triage_audit):
+                        ids = entry.get("matched_rule_ids") or []
+                        if ids:
+                            rule_id = str(ids[0])
+                            break
                 blockers.append({"type": "red_flag_unacknowledged", "id": rule_id})
 
             for doc in ocr.documents:
@@ -831,6 +1101,11 @@ class SessionStore:
                 raise SignBlockersError(blockers)
 
             new_version = int(row["version"]) + 1
+            raw_dual = json.loads((row["dual_codes_json"] if "dual_codes_json" in row.keys() else "[]") or "[]")
+            cb_ver = load_ayush_codebook().codebook_version if raw_dual else None
+            abha_val = row["abha_address"] if "abha_address" in row.keys() else None
+            vitals_val = json.loads(row["vitals_json"]) if ("vitals_json" in row.keys() and row["vitals_json"]) else None
+            vital_flags_val = json.loads((row["vital_flags_json"] if "vital_flags_json" in row.keys() else "[]") or "[]")
             c_hash = compute_content_hash(
                 summary,
                 ocr,
@@ -838,15 +1113,23 @@ class SessionStore:
                 acknowledged_at=row["acknowledged_at"],
                 version=new_version,
                 approved_at=now,
+                signed_by_name=resolved_name,
+                signed_by_hpr_id=resolved_hpr,
+                dual_codes=raw_dual,
+                codebook_version=cb_ver,
+                abha_address=abha_val,
+                vitals=vitals_val,
+                vital_flags=vital_flags_val,
             )
             conn.execute(
                 """
                 UPDATE sessions
-                SET status = 'approved', approved_by = ?, approved_at = ?, content_hash = ?,
+                SET status = 'approved', approved_by = ?, approved_at = ?,
+                    signed_by_name = ?, signed_by_hpr_id = ?, codebook_version = ?, content_hash = ?,
                     version = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (doctor_name, now, c_hash, new_version, now, session_id),
+                (resolved_name, now, resolved_name, resolved_hpr, cb_ver, c_hash, new_version, now, session_id),
             )
             conn.commit()
             updated = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()

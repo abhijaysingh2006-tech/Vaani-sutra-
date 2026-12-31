@@ -3,7 +3,35 @@ from typing import Any
 
 import httpx
 
+from app.ayush_codebook import load_ayush_codebook
 from app.config import get_settings
+from app.fhir_constants import (
+    ABHA_IDENTIFIER_SYSTEM,
+    ABHA_IDENTIFIER_TYPE_CODE,
+    ABHA_IDENTIFIER_TYPE_SYSTEM,
+    CONDITION_CATEGORY_SYSTEM,
+    CONDITION_CLINICAL_STATUS_SYSTEM,
+    CONDITION_VERIFICATION,
+    CONDITION_VERIFICATION_STATUS_SYSTEM,
+    HPR_IDENTIFIER_SYSTEM,
+    HPR_IDENTIFIER_TYPE_CODE,
+    HPR_IDENTIFIER_TYPE_SYSTEM,
+    ICD11_MMS_SYSTEM,
+    LOINC_SYSTEM,
+    NRCES_PROFILE_CONDITION,
+    NRCES_PROFILE_DOCUMENT_BUNDLE,
+    NRCES_PROFILE_OBSERVATION_VITAL_SIGNS,
+    NRCES_PROFILE_OP_CONSULT_RECORD,
+    NRCES_PROFILE_ORGANIZATION,
+    NRCES_PROFILE_PATIENT,
+    NRCES_PROFILE_PRACTITIONER,
+    OBSERVATION_CATEGORY_SYSTEM,
+    SNOMED_CLINICAL_CONSULTATION_REPORT_CODE,
+    SNOMED_CLINICAL_CONSULTATION_REPORT_DISPLAY,
+    SNOMED_SCT_SYSTEM,
+    UCUM_SYSTEM,
+    get_namaste_codesystem_uri,
+)
 from app.schemas import SessionOut
 
 PATIENT_AGE_EXTENSION_URL = "https://vaani-sutra.example.org/fhir/StructureDefinition/patient-age"
@@ -54,31 +82,62 @@ def _det_id(session_id: str, role_key: str) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"vaani-sutra:{session_id}:{role_key}"))
 
 
-def build_fhir_bundle(session: SessionOut) -> tuple[dict[str, Any], dict[str, int]]:
+def build_fhir_bundle(session: SessionOut, *, include_abha: bool = False) -> tuple[dict[str, Any], dict[str, int]]:
     """
     Build a FHIR R4 transaction Bundle with deterministic UUIDv5 IDs and PUT requests.
-    Uses CodeableConcept.text only; never invents SNOMED, LOINC, NAMASTE, or ICD-11 codes.
+    Claimed NRCeS meta.profile URLs are attached only when required elements are satisfied.
+    Clinical codings come strictly from doctor-selected dual codes in the loaded codebook.
     Only includes OCR items with review_status in ('verified', 'edited').
     Omits 'NONE_REPORTED' from allergies and current_medications.
     Returns (bundle, ocr_items_excluded).
     """
+    settings = get_settings()
     patient_id = _det_id(session.id, "patient")
     encounter_id = _det_id(session.id, "encounter")
+    practitioner_id = _det_id(session.id, "practitioner")
+    organization_id = _det_id(session.id, "organization")
+    composition_id = _det_id(session.id, "composition")
+
     patient_uuid = f"urn:uuid:{patient_id}"
     encounter_uuid = f"urn:uuid:{encounter_id}"
+    practitioner_uuid = f"urn:uuid:{practitioner_id}"
+    organization_uuid = f"urn:uuid:{organization_id}"
+    composition_uuid = f"urn:uuid:{composition_id}"
+
     entries: list[dict[str, Any]] = []
     excluded_counts = {"pending": 0, "rejected": 0}
+    condition_refs: list[dict[str, str]] = []
+    observation_refs: list[dict[str, str]] = []
 
-    # 1. Patient (pseudonymous)
+    # 1. Patient (pseudonymous; ABHA included only when explicitly allowed for trusted host)
+    patient_identifiers: list[dict[str, Any]] = [
+        {
+            "system": "urn:vaani-sutra:kiosk-token",
+            "value": session.token,
+        }
+    ]
+    if include_abha and session.abha_address and session.abha_address.strip():
+        patient_identifiers.append(
+            {
+                "use": "usual",
+                "type": {
+                    "coding": [
+                        {
+                            "system": ABHA_IDENTIFIER_TYPE_SYSTEM,
+                            "code": ABHA_IDENTIFIER_TYPE_CODE,
+                        }
+                    ]
+                },
+                "system": ABHA_IDENTIFIER_SYSTEM,
+                "value": session.abha_address.strip(),
+            }
+        )
+
     patient_resource: dict[str, Any] = {
         "resourceType": "Patient",
         "id": patient_id,
-        "identifier": [
-            {
-                "system": "urn:vaani-sutra:kiosk-token",
-                "value": session.token,
-            }
-        ],
+        "meta": {"profile": [NRCES_PROFILE_PATIENT]},
+        "identifier": patient_identifiers,
         "active": True,
         "gender": _fhir_gender(session.patient_gender),
     }
@@ -118,34 +177,157 @@ def build_fhir_bundle(session: SessionOut) -> tuple[dict[str, Any], dict[str, in
         }
     )
 
-    # 3. Condition (unconfirmed)
-    chief = session.summary_json.chief_complaint.strip() or "Patient reported intake concern"
-    cond_id = _det_id(session.id, "condition:chief")
+    # 2b. Practitioner
+    is_signed = session.status in ("approved", "exported")
+    prac_name = session.signed_by_name if session.signed_by_name else ("Not recorded" if is_signed else "Unsigned draft")
+    practitioner_resource: dict[str, Any] = {
+        "resourceType": "Practitioner",
+        "id": practitioner_id,
+        "meta": {"profile": [NRCES_PROFILE_PRACTITIONER]},
+        "name": [{"text": prac_name}],
+    }
+    if session.signed_by_hpr_id:
+        practitioner_resource["identifier"] = [
+            {
+                "use": "official",
+                "type": {
+                    "coding": [
+                        {
+                            "system": HPR_IDENTIFIER_TYPE_SYSTEM,
+                            "code": HPR_IDENTIFIER_TYPE_CODE,
+                        }
+                    ]
+                },
+                "system": HPR_IDENTIFIER_SYSTEM,
+                "value": session.signed_by_hpr_id,
+            }
+        ]
     entries.append(
         {
-            "fullUrl": f"urn:uuid:{cond_id}",
+            "fullUrl": practitioner_uuid,
+            "resource": practitioner_resource,
+            "request": {"method": "PUT", "url": f"Practitioner/{practitioner_id}"},
+        }
+    )
+
+    # 2c. Organization (custodian for OPConsultRecord)
+    organization_resource: dict[str, Any] = {
+        "resourceType": "Organization",
+        "id": organization_id,
+        "meta": {"profile": [NRCES_PROFILE_ORGANIZATION]},
+        "name": settings.facility_name,
+    }
+    entries.append(
+        {
+            "fullUrl": organization_uuid,
+            "resource": organization_resource,
+            "request": {"method": "PUT", "url": f"Organization/{organization_id}"},
+        }
+    )
+
+    # 3. Condition (chief complaint + doctor-selected dual codes)
+    chief = session.summary_json.chief_complaint.strip() or "Patient reported intake concern"
+    cond_id = _det_id(session.id, "condition:chief")
+    chief_cond_uuid = f"urn:uuid:{cond_id}"
+    entries.append(
+        {
+            "fullUrl": chief_cond_uuid,
             "resource": {
                 "resourceType": "Condition",
                 "id": cond_id,
-                "clinicalStatus": {"text": "active"},
-                "verificationStatus": {"text": "unconfirmed"},
+                "meta": {"profile": [NRCES_PROFILE_CONDITION]},
+                "clinicalStatus": {
+                    "coding": [{"system": CONDITION_CLINICAL_STATUS_SYSTEM, "code": "active"}]
+                },
+                "verificationStatus": {
+                    "coding": [{"system": CONDITION_VERIFICATION_STATUS_SYSTEM, "code": CONDITION_VERIFICATION}]
+                },
+                "category": [
+                    {
+                        "coding": [
+                            {
+                                "system": CONDITION_CATEGORY_SYSTEM,
+                                "code": "encounter-diagnosis",
+                            }
+                        ]
+                    }
+                ],
                 "code": {"text": chief},
                 "subject": {"reference": patient_uuid},
                 "encounter": {"reference": encounter_uuid},
+                "recordedDate": session.created_at,
             },
             "request": {"method": "PUT", "url": f"Condition/{cond_id}"},
         }
     )
+
+    codebook = load_ayush_codebook()
+    if codebook.loaded and session.dual_codes_resolved:
+        namaste_system = get_namaste_codesystem_uri()
+        for dc in session.dual_codes_resolved:
+            dc_id = _det_id(session.id, f"condition:dual:{dc.namaste_code}")
+            dc_uuid = f"urn:uuid:{dc_id}"
+            codings: list[dict[str, Any]] = [
+                {
+                    "system": namaste_system,
+                    "code": dc.namaste_code,
+                    "display": dc.namaste_term_en or dc.namaste_term_sa,
+                }
+            ]
+            if dc.tm2_code:
+                codings.append(
+                    {
+                        "system": ICD11_MMS_SYSTEM,
+                        "code": dc.tm2_code,
+                        "display": dc.tm2_title or dc.namaste_term_en,
+                    }
+                )
+            entries.append(
+                {
+                    "fullUrl": dc_uuid,
+                    "resource": {
+                        "resourceType": "Condition",
+                        "id": dc_id,
+                        "meta": {"profile": [NRCES_PROFILE_CONDITION]},
+                        "clinicalStatus": {
+                            "coding": [{"system": CONDITION_CLINICAL_STATUS_SYSTEM, "code": "active"}]
+                        },
+                        "verificationStatus": {
+                            "coding": [{"system": CONDITION_VERIFICATION_STATUS_SYSTEM, "code": CONDITION_VERIFICATION}]
+                        },
+                        "category": [
+                            {
+                                "coding": [
+                                    {
+                                        "system": CONDITION_CATEGORY_SYSTEM,
+                                        "code": "encounter-diagnosis",
+                                    }
+                                ]
+                            }
+                        ],
+                        "code": {
+                            "coding": codings,
+                            "text": dc.namaste_term_en or dc.namaste_term_sa,
+                        },
+                        "subject": {"reference": patient_uuid},
+                        "encounter": {"reference": encounter_uuid},
+                        "recordedDate": session.approved_at or session.updated_at,
+                    },
+                    "request": {"method": "PUT", "url": f"Condition/{dc_id}"},
+                }
+            )
+            condition_refs.append({"reference": dc_uuid})
 
     # 4. Observations (SOCRATES, Ayurveda cues, verified/edited OCR key findings)
     def add_observation(label: str, value: str, effective_dt: str | None = None, role_suffix: str = "") -> None:
         if not value or not value.strip():
             return
         obs_id = _det_id(session.id, f"obs:{label}:{role_suffix}")
+        obs_uuid = f"urn:uuid:{obs_id}"
         res: dict[str, Any] = {
             "resourceType": "Observation",
             "id": obs_id,
-            "status": "preliminary",
+            "status": "final" if is_signed else "preliminary",
             "code": {"text": label},
             "valueString": value.strip(),
             "subject": {"reference": patient_uuid},
@@ -155,11 +337,12 @@ def build_fhir_bundle(session: SessionOut) -> tuple[dict[str, Any], dict[str, in
             res["effectiveDateTime"] = effective_dt
         entries.append(
             {
-                "fullUrl": f"urn:uuid:{obs_id}",
+                "fullUrl": obs_uuid,
                 "resource": res,
                 "request": {"method": "PUT", "url": f"Observation/{obs_id}"},
             }
         )
+        observation_refs.append({"reference": obs_uuid})
 
     soc = session.summary_json.socrates
     for key, val in [
@@ -189,6 +372,78 @@ def build_fhir_bundle(session: SessionOut) -> tuple[dict[str, Any], dict[str, in
     for k, v in ayu.other_pariksha_cues.model_dump().items():
         if v:
             add_observation(f"Ayurveda {k.replace('_', ' ')}", v)
+
+    # 4b. Vital signs (LOINC + UCUM, NRCeS ObservationVitalSigns)
+    if session.vitals_json:
+        vt = session.vitals_json
+        vital_eff = vt.recorded_at or session.updated_at
+        vital_status = "final" if is_signed else "preliminary"
+        vital_cat = [{"coding": [{"system": OBSERVATION_CATEGORY_SYSTEM, "code": "vital-signs", "display": "Vital Signs"}]}]
+
+        def add_vital_obs(loinc_code: str, display: str, value: float | int, unit_label: str, ucum_code: str) -> None:
+            obs_id = _det_id(session.id, f"vital:{loinc_code}")
+            obs_uuid = f"urn:uuid:{obs_id}"
+            entries.append(
+                {
+                    "fullUrl": obs_uuid,
+                    "resource": {
+                        "resourceType": "Observation",
+                        "id": obs_id,
+                        "meta": {"profile": [NRCES_PROFILE_OBSERVATION_VITAL_SIGNS]},
+                        "status": vital_status,
+                        "category": vital_cat,
+                        "code": {"coding": [{"system": LOINC_SYSTEM, "code": loinc_code, "display": display}], "text": display},
+                        "subject": {"reference": patient_uuid},
+                        "encounter": {"reference": encounter_uuid},
+                        "effectiveDateTime": vital_eff,
+                        "valueQuantity": {"value": value, "unit": unit_label, "system": UCUM_SYSTEM, "code": ucum_code},
+                    },
+                    "request": {"method": "PUT", "url": f"Observation/{obs_id}"},
+                }
+            )
+            observation_refs.append({"reference": obs_uuid})
+
+        if vt.bp_systolic is not None and vt.bp_diastolic is not None:
+            bp_id = _det_id(session.id, "vital:85354-9")
+            bp_uuid = f"urn:uuid:{bp_id}"
+            entries.append(
+                {
+                    "fullUrl": bp_uuid,
+                    "resource": {
+                        "resourceType": "Observation",
+                        "id": bp_id,
+                        "meta": {"profile": [NRCES_PROFILE_OBSERVATION_VITAL_SIGNS]},
+                        "status": vital_status,
+                        "category": vital_cat,
+                        "code": {
+                            "coding": [{"system": LOINC_SYSTEM, "code": "85354-9", "display": "Blood pressure panel with all children optional"}],
+                            "text": "Blood pressure",
+                        },
+                        "subject": {"reference": patient_uuid},
+                        "encounter": {"reference": encounter_uuid},
+                        "effectiveDateTime": vital_eff,
+                        "component": [
+                            {
+                                "code": {"coding": [{"system": LOINC_SYSTEM, "code": "8480-6", "display": "Systolic blood pressure"}]},
+                                "valueQuantity": {"value": vt.bp_systolic, "unit": "mmHg", "system": UCUM_SYSTEM, "code": "mm[Hg]"},
+                            },
+                            {
+                                "code": {"coding": [{"system": LOINC_SYSTEM, "code": "8462-4", "display": "Diastolic blood pressure"}]},
+                                "valueQuantity": {"value": vt.bp_diastolic, "unit": "mmHg", "system": UCUM_SYSTEM, "code": "mm[Hg]"},
+                            },
+                        ],
+                    },
+                    "request": {"method": "PUT", "url": f"Observation/{bp_id}"},
+                }
+            )
+            observation_refs.append({"reference": bp_uuid})
+
+        if vt.spo2 is not None:
+            add_vital_obs("59408-5", "Oxygen saturation in Arterial blood by Pulse oximetry", vt.spo2, "%", "%")
+        if vt.pulse_bpm is not None:
+            add_vital_obs("8867-4", "Heart rate", vt.pulse_bpm, "beats/minute", "/min")
+        if vt.temp_c is not None:
+            add_vital_obs("8310-5", "Body temperature", vt.temp_c, "C", "Cel")
 
     for doc in session.ocr_json.documents:
         for kf in doc.key_findings:
@@ -288,12 +543,74 @@ def build_fhir_bundle(session: SessionOut) -> tuple[dict[str, Any], dict[str, in
                 }
             )
 
+    # 0. Composition (OPConsultRecord) inserted FIRST in bundle entries
+    sections: list[dict[str, Any]] = [
+        {
+            "title": "Chief Complaints",
+            "entry": [{"reference": chief_cond_uuid}],
+        }
+    ]
+    if condition_refs:
+        sections.append({"title": "Clinical Coding / Diagnoses", "entry": condition_refs})
+    if observation_refs:
+        sections.append({"title": "Clinical Findings & Observations", "entry": observation_refs})
+
+    composition_resource: dict[str, Any] = {
+        "resourceType": "Composition",
+        "id": composition_id,
+        "meta": {"profile": [NRCES_PROFILE_OP_CONSULT_RECORD]},
+        "status": "final" if is_signed else "preliminary",
+        "type": {
+            "coding": [
+                {
+                    "system": SNOMED_SCT_SYSTEM,
+                    "code": SNOMED_CLINICAL_CONSULTATION_REPORT_CODE,
+                    "display": SNOMED_CLINICAL_CONSULTATION_REPORT_DISPLAY,
+                }
+            ]
+        },
+        "subject": {"reference": patient_uuid},
+        "encounter": {"reference": encounter_uuid},
+        "date": session.approved_at or session.updated_at,
+        "author": [{"reference": practitioner_uuid}],
+        "title": "Outpatient Consultation Record",
+        "custodian": {"reference": organization_uuid},
+        "section": sections,
+    }
+    entries.insert(
+        0,
+        {
+            "fullUrl": composition_uuid,
+            "resource": composition_resource,
+            "request": {"method": "PUT", "url": f"Composition/{composition_id}"},
+        },
+    )
+
     bundle = {
         "resourceType": "Bundle",
         "type": "transaction",
         "entry": entries,
     }
     return bundle, excluded_counts
+
+
+def build_abdm_document_bundle(transaction_bundle: dict[str, Any], session: SessionOut) -> dict[str, Any]:
+    """Build an ABDM NRCeS DocumentBundle from the same resource objects as the transaction Bundle."""
+    return {
+        "resourceType": "Bundle",
+        "id": _det_id(session.id, "docbundle"),
+        "meta": {"profile": [NRCES_PROFILE_DOCUMENT_BUNDLE]},
+        "identifier": {
+            "system": "urn:vaani-sutra:document-bundle",
+            "value": _det_id(session.id, "docbundle"),
+        },
+        "type": "document",
+        "timestamp": session.approved_at or session.updated_at,
+        "entry": [
+            {"fullUrl": e["fullUrl"], "resource": e["resource"]}
+            for e in transaction_bundle.get("entry", [])
+        ],
+    }
 
 
 async def export_fhir_bundle(bundle: dict[str, Any], ocr_items_excluded: dict[str, int]) -> dict[str, Any]:

@@ -96,5 +96,17 @@
   "ageGroupAria": "ವಯಸ್ಸಿನ ಆಯ್ಕೆಗಳು",
   "genderGroupAria": "ಲಿಂಗ ಆಯ್ಕೆಗಳು",
   "docPrefGroupAria": "ವೈದ್ಯರ ಆದ್ಯತೆ ಆಯ್ಕೆಗಳು",
-  "chiefComplaintOpen": "ಇಂದು ನಿಮಗೆ ಯಾವ ಮುಖ್ಯ ಸಮಸ್ಯೆ ಇದೆ?"
+  "chiefComplaintOpen": "ಇಂದು ನಿಮಗೆ ಯಾವ ಮುಖ್ಯ ಸಮಸ್ಯೆ ಇದೆ?",
+  "tokenHandoffHeading": "ನಿಮ್ಮ ಸರದಿ ಟೋಕನ್",
+  "tokenReassurance": "ದಯವಿಟ್ಟು ನಿರೀಕ್ಷಣಾ ಪ್ರದೇಶಕ್ಕೆ ತೆರಳಿ. ನಿಮ್ಮ ವಿವರಗಳನ್ನು ವೈದ್ಯರಿಗೆ ಕಳುಹಿಸಲಾಗಿದೆ.",
+  "tokenPrefFemale": "ವೈದ್ಯರ ಆದ್ಯತೆ ದಾಖಲಾಗಿದೆ: ಮಹಿಳಾ ವೈದ್ಯರು",
+  "tokenPrefMale": "ವೈದ್ಯರ ಆದ್ಯತೆ ದಾಖಲಾಗಿದೆ: ಪುರುಷ ವೈದ್ಯರು",
+  "tokenPrefAny": "ವೈದ್ಯರ ಆದ್ಯತೆ ದಾಖಲಾಗಿದೆ: ಯಾವುದೇ ಆದ್ಯತೆ ಇಲ್ಲ",
+  "pauseCountdown": "ನಿಲ್ಲಿಸಿ",
+  "resumeCountdown": "ಮುಂದುವರಿಸಿ",
+  "pausedCapReached": "ಗರಿಷ್ಠ ವಿರಾಮ ಮುಗಿದಿದೆ",
+  "networkRetryMessage": "ಸಂಪರ್ಕ ಕಡಿತಗೊಂಡಿದೆ. ನಿಮ್ಮ ಉತ್ತರಗಳು ಈ ಪರದೆಯಲ್ಲಿ ಉಳಿದಿವೆ.",
+  "retryButton": "ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ",
+  "offlineNotice": "ಇಂಟರ್ನೆಟ್ ಸಂಪರ್ಕವಿಲ್ಲ. ಸಂಪರ್ಕಕ್ಕಾಗಿ ಕಾಯಲಾಗುತ್ತಿದೆ…",
+  "micStopButton": "ನಿಲ್ಲಿಸಿ"
 }

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import esbuild from "esbuild";
 
 function loadTs(entryPoint) {
@@ -15,7 +18,7 @@ function loadTs(entryPoint) {
   return mod.exports;
 }
 
-const { sortQueue, applyQueueEvent, mergeNoteConflicts, signBlockers } = loadTs(
+const { sortQueue, applyQueueEvent, mergeNoteConflicts, signBlockers, computeLabTrends } = loadTs(
   "src/utils/doctorQueue.ts"
 );
 const { createQueueConnectionMachine, SSE_STALE_MS } = loadTs("src/utils/doctorStream.ts");
@@ -237,4 +240,48 @@ function makeSession(overrides = {}) {
   assert.ok(!sub.includes("Prefers:"));
 }
 
-console.log("All 6 doctor workstation unit test suites passed!");
+// 7. computeLabTrends
+{
+  const res = computeLabTrends([
+    {
+      key_findings: [
+        { name: "HbA1c", value: "6.8", unit: "%", review_status: "verified", collected_at: "2025-01-10", date_unknown: false },
+        { name: "Glycosylated hemoglobin", value: "7.4", unit: "%", review_status: "edited", collected_at: "2025-04-10", date_unknown: false },
+        { name: "HbA1c", value: "9.0", unit: "%", review_status: "pending", collected_at: "2025-05-01", date_unknown: false },
+        { name: "Hemoglobin", value: "12.0", unit: "g/dL", review_status: "verified", collected_at: "2025-01-10", date_unknown: false },
+        { name: "Hb", value: "130", unit: "g/L", review_status: "verified", collected_at: "2025-04-10", date_unknown: false },
+        { name: "TSH", value: "<0.05", unit: "mIU/L", review_status: "verified", collected_at: "2025-01-10", date_unknown: false },
+        { name: "TSH", value: "1.2", unit: "mIU/L", review_status: "verified", collected_at: "2025-04-10", date_unknown: false },
+        { name: "Creatinine", value: "0.9", unit: "mg/dL", review_status: "verified", collected_at: null, date_unknown: true },
+        { name: "Creatinine", value: "1.1", unit: "mg/dL", review_status: "verified", collected_at: "2025-04-10", date_unknown: false },
+      ],
+    },
+  ]);
+  assert.equal(res.unverifiedCount, 1);
+  const hba1c = res.trends.find((t) => t.label === "HbA1c");
+  assert.ok(hba1c);
+  assert.equal(hba1c.deltaText, "HbA1c: 6.8% → 7.4% (+0.6 ↑)");
+  assert.equal(hba1c.dateRange, "2025-01-10 → 2025-04-10");
+
+  const hb = res.trends.find((t) => t.label === "Hemoglobin");
+  assert.ok(hb);
+  assert.equal(hb.mixedUnits, true);
+  assert.equal(hb.deltaText, "Hemoglobin: units differ");
+
+  assert.equal(res.trends.find((t) => t.label === "TSH"), undefined);
+  assert.equal(res.trends.find((t) => t.label === "Creatinine"), undefined);
+}
+
+// 8. i18n completeness across all 6 languages
+{
+  const here = dirname(fileURLToPath(import.meta.url));
+  const en = JSON.parse(readFileSync(resolve(here, "../src/i18n/en.json"), "utf-8"));
+  const enKeys = Object.keys(en).sort();
+  for (const lang of ["hi", "kn", "ta", "te", "mr"]) {
+    const obj = JSON.parse(readFileSync(resolve(here, `../src/i18n/${lang}.json`), "utf-8"));
+    const missing = enKeys.filter((k) => !(k in obj) || !String(obj[k]).trim());
+    assert.deepEqual(missing, [], `Missing i18n keys in ${lang}.json: ${missing.join(", ")}`);
+  }
+}
+
+console.log("All 8 doctor workstation & i18n unit test suites passed!");

@@ -252,3 +252,160 @@ export function mergeNoteConflicts(
 
   return { merged, conflicts };
 }
+
+// --- Phase B.3: Lab Trends ---
+
+export interface LabTrendItem {
+  key: string;
+  label: string;
+  unit: string;
+  mixedUnits: boolean;
+  firstValue: number | null;
+  lastValue: number | null;
+  deltaText: string;
+  dateRange: string;
+  pointCount: number;
+}
+
+export interface LabTrendsResult {
+  trends: LabTrendItem[];
+  unverifiedCount: number;
+}
+
+const LAB_ALIAS_TABLE: Record<string, string> = {
+  hb: "Hemoglobin",
+  haemoglobin: "Hemoglobin",
+  hemoglobin: "Hemoglobin",
+  hba1c: "HbA1c",
+  "glycosylated hemoglobin": "HbA1c",
+  "glycated hemoglobin": "HbA1c",
+  fbs: "Fasting Blood Sugar",
+  "fasting blood sugar": "Fasting Blood Sugar",
+  "fasting glucose": "Fasting Blood Sugar",
+  ppbs: "Postprandial Blood Sugar",
+  "postprandial blood sugar": "Postprandial Blood Sugar",
+  rbs: "Random Blood Sugar",
+  "random blood sugar": "Random Blood Sugar",
+  tsh: "TSH",
+  "thyroid stimulating hormone": "TSH",
+  creatinine: "Creatinine",
+  "serum creatinine": "Creatinine",
+  urea: "Blood Urea",
+  "blood urea": "Blood Urea",
+  bun: "BUN",
+  cholesterol: "Total Cholesterol",
+  "total cholesterol": "Total Cholesterol",
+  ldl: "LDL Cholesterol",
+  hdl: "HDL Cholesterol",
+  triglycerides: "Triglycerides",
+  alt: "ALT (SGPT)",
+  sgpt: "ALT (SGPT)",
+  ast: "AST (SGOT)",
+  sgot: "AST (SGOT)",
+  platelets: "Platelet Count",
+  "platelet count": "Platelet Count",
+};
+
+function normalizeLabName(raw: string): string {
+  const cleaned = raw.trim().toLowerCase().replace(/\s+/g, " ");
+  return LAB_ALIAS_TABLE[cleaned] || raw.trim();
+}
+
+export function computeLabTrends(
+  documents: Array<{
+    date?: string | null;
+    key_findings?: Array<{
+      name?: string | null;
+      value?: string | null;
+      unit?: string | null;
+      review_status?: string | null;
+      collected_at?: string | null;
+      date_unknown?: boolean | null;
+    }>;
+  }>
+): LabTrendsResult {
+  let unverifiedCount = 0;
+
+  interface Point {
+    label: string;
+    value: number;
+    unit: string;
+    collectedAt: string;
+  }
+
+  const groups = new Map<string, Point[]>();
+
+  for (const doc of documents || []) {
+    for (const kf of doc.key_findings || []) {
+      const status = kf.review_status || "pending";
+      if (status === "pending") {
+        unverifiedCount += 1;
+        continue;
+      }
+      if (status !== "verified" && status !== "edited") {
+        continue;
+      }
+      if (kf.date_unknown || !kf.collected_at) continue;
+      const rawVal = (kf.value || "").trim();
+      if (!rawVal || rawVal.startsWith("<") || rawVal.startsWith(">")) continue;
+      const num = Number(rawVal);
+      if (!Number.isFinite(num)) continue;
+      const rawName = (kf.name || "").trim();
+      if (!rawName) continue;
+
+      const canonical = normalizeLabName(rawName);
+      const key = canonical.toLowerCase();
+      const unit = (kf.unit || "").trim();
+      const list = groups.get(key) || [];
+      list.push({ label: canonical, value: num, unit, collectedAt: kf.collected_at });
+      groups.set(key, list);
+    }
+  }
+
+  const trends: LabTrendItem[] = [];
+  for (const [key, pts] of groups.entries()) {
+    const distinctDates = new Set(pts.map((p) => p.collectedAt));
+    if (distinctDates.size < 2) continue;
+
+    pts.sort((a, b) => a.collectedAt.localeCompare(b.collectedAt));
+    const units = new Set(pts.map((p) => p.unit.toLowerCase()));
+    const first = pts[0];
+    const last = pts[pts.length - 1];
+    const dateRange = `${first.collectedAt} → ${last.collectedAt}`;
+
+    if (units.size > 1) {
+      trends.push({
+        key,
+        label: first.label,
+        unit: "",
+        mixedUnits: true,
+        firstValue: null,
+        lastValue: null,
+        deltaText: `${first.label}: units differ`,
+        dateRange,
+        pointCount: pts.length,
+      });
+      continue;
+    }
+
+    const diff = Number((last.value - first.value).toFixed(2));
+    const arrow = diff > 0 ? "↑" : diff < 0 ? "↓" : "→";
+    const sign = diff > 0 ? "+" : "";
+    const unitSuffix = first.unit ? (first.unit === "%" ? "%" : ` ${first.unit}`) : "";
+    const deltaText = `${first.label}: ${first.value}${unitSuffix} → ${last.value}${unitSuffix} (${sign}${diff} ${arrow})`;
+
+    trends.push({
+      key,
+      label: first.label,
+      unit: first.unit,
+      mixedUnits: false,
+      firstValue: first.value,
+      lastValue: last.value,
+      deltaText,
+      dateRange,
+      pointCount: pts.length,
+    });
+  }
+
+  return { trends, unverifiedCount };
+}

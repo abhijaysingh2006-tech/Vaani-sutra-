@@ -186,6 +186,36 @@ export interface TriageAuditEntry {
   evaluated_at: string;
 }
 
+export interface DualCodeRef {
+  namaste_code: string;
+  tm2_code?: string | null;
+}
+
+export interface DualCodeResolved {
+  namaste_code: string;
+  namaste_term_sa: string;
+  namaste_term_en: string;
+  tm2_code?: string | null;
+  tm2_title?: string | null;
+  source?: string | null;
+}
+
+export interface VitalsData {
+  bp_systolic?: number | null;
+  bp_diastolic?: number | null;
+  spo2?: number | null;
+  pulse_bpm?: number | null;
+  temp_c?: number | null;
+  recorded_at?: string | null;
+}
+
+export interface AyushCodebookStatus {
+  loaded: boolean;
+  codebook_version: string | null;
+  entry_count: number;
+  entries_with_tm2: number;
+}
+
 export interface PatientSession {
   id: string;
   token: string;
@@ -222,6 +252,22 @@ export interface PatientSession {
   updated_at: string;
   approved_by: string | null;
   approved_at: string | null;
+  signed_by_name?: string | null;
+  signed_by_hpr_id?: string | null;
+  dual_codes_json?: DualCodeRef[];
+  dual_codes_resolved?: DualCodeResolved[];
+  codebook_version?: string | null;
+  abha_address?: string | null;
+  vitals_json?: VitalsData | null;
+  vital_flags_json?: Array<{
+    source: string;
+    rule_id: string;
+    rule_version: string;
+    reason: string;
+    status: "active" | "resolved";
+    triggered_at?: string;
+    resolved_at?: string;
+  }>;
   turn_count: number;
   content_hash: string | null;
   fhir_bundle_id: string | null;

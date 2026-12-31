@@ -2,6 +2,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import time
 from collections import defaultdict, deque
 from typing import Optional
@@ -11,13 +12,34 @@ from fastapi import Cookie, HTTPException, Request, status
 from app.config import get_settings
 
 COOKIE_NAME = "vs_doctor_session"
+_HPR_RE = re.compile(r"^[A-Za-z0-9\-/ ]{0,40}$")
 
 
-def create_signed_cookie_value(doctor_name: str = "Doctor", role: str = "doctor", ttl_seconds: int = 86400) -> str:
+def validate_hpr_id(hpr_id: Optional[str]) -> Optional[str]:
+    if hpr_id is None:
+        return None
+    cleaned = hpr_id.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 40 or not _HPR_RE.match(cleaned):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="HPR ID must be at most 40 characters (letters, digits, '-', '/', spaces).",
+        )
+    return cleaned
+
+
+def create_signed_cookie_value(
+    doctor_name: Optional[str] = None,
+    hpr_id: Optional[str] = None,
+    role: str = "doctor",
+    ttl_seconds: int = 86400,
+) -> str:
     settings = get_settings()
     payload = {
         "role": role,
-        "doctor_name": doctor_name.strip(),
+        "doctor_name": (doctor_name or "").strip(),
+        "hpr_id": (hpr_id or "").strip(),
         "exp": int(time.time()) + ttl_seconds,
     }
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -42,9 +64,8 @@ def parse_signed_cookie_value(token: Optional[str]) -> Optional[dict[str, str]]:
         if payload.get("role") != "doctor":
             return None
         name = str(payload.get("doctor_name") or "").strip()
-        if not name:
-            return None
-        return {"role": "doctor", "doctor_name": name}
+        hpr = str(payload.get("hpr_id") or "").strip()
+        return {"role": "doctor", "doctor_name": name, "hpr_id": hpr}
     except Exception:
         return None
 
@@ -53,14 +74,19 @@ def verify_signed_cookie_value(token: Optional[str]) -> bool:
     return parse_signed_cookie_value(token) is not None
 
 
-def require_doctor_auth(vs_doctor_session: Optional[str] = Cookie(default=None)) -> str:
+def require_doctor_claims(vs_doctor_session: Optional[str] = Cookie(default=None)) -> dict[str, str]:
     parsed = parse_signed_cookie_value(vs_doctor_session)
     if not parsed:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Doctor authentication required",
         )
-    return parsed["doctor_name"]
+    return parsed
+
+
+def require_doctor_auth(vs_doctor_session: Optional[str] = Cookie(default=None)) -> str:
+    parsed = require_doctor_claims(vs_doctor_session)
+    return parsed["doctor_name"] or "Doctor"
 
 
 class SlidingWindowRateLimiter:

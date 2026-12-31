@@ -1,6 +1,9 @@
 import type {
+  AyushCodebookStatus,
   ChatResponse,
   ClinicalMode,
+  DualCodeRef,
+  DualCodeResolved,
   DoctorPreference,
   InputType,
   IntakeStage,
@@ -10,7 +13,19 @@ import type {
   PatientGender,
   PatientSession,
   StructuredSummary,
+  VitalsData,
 } from "./types";
+
+export function makeClientRequestId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === "x" ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
 
 const BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, "") || "http://localhost:8000";
 
@@ -68,6 +83,7 @@ export const api = {
     jsonFetch<{
       status: string;
       triage_rules_version?: string;
+      token_pause_max_sec?: number;
       integrations: {
         gemini: boolean;
         sarvam: boolean;
@@ -109,6 +125,7 @@ export const api = {
       patientAge?: string;
       patientGender?: PatientGender;
       doctorPreference?: DoctorPreference;
+      clientRequestId?: string;
     }
   ) =>
     jsonFetch<ChatResponse>("/api/chat", {
@@ -120,6 +137,7 @@ export const api = {
         message,
         input_source: inputSource === "keyboard" ? "text" : inputSource,
         is_correction: isCorrection,
+        client_request_id: extra?.clientRequestId || makeClientRequestId(),
         ...(bodyZones ? { body_zones: bodyZones } : {}),
         ...(extra?.inputType ? { input_type: extra.inputType } : {}),
         ...(extra?.patientAge !== undefined ? { patient_age: extra.patientAge } : {}),
@@ -134,9 +152,10 @@ export const api = {
       body: JSON.stringify({ status }),
     }),
 
-  finishSession: (sessionId: string) =>
+  finishSession: (sessionId: string, clientRequestId?: string) =>
     jsonFetch<PatientSession>(`/api/sessions/${sessionId}/finish`, {
       method: "POST",
+      body: JSON.stringify({ client_request_id: clientRequestId || makeClientRequestId() }),
     }),
 
   abandonSession: (sessionId: string) =>
@@ -145,10 +164,11 @@ export const api = {
       { method: "POST" }
     ),
 
-  uploadOcr: (file: File, sessionId?: string) => {
+  uploadOcr: (file: File, sessionId?: string, clientRequestId?: string) => {
     const fd = new FormData();
     fd.append("file", file);
     if (sessionId) fd.append("session_id", sessionId);
+    fd.append("client_request_id", clientRequestId || makeClientRequestId());
     return jsonFetch<OcrResponse>("/api/ocr", {
       method: "POST",
       body: fd,
@@ -204,16 +224,23 @@ export const api = {
     jsonFetch<{
       authenticated: boolean;
       doctor_name?: string | null;
+      hpr_id?: string | null;
+      require_signer_name?: boolean;
       idle_lock_minutes?: number;
       allow_sample_data?: boolean;
       demo_mode?: boolean;
       is_public_fhir?: boolean;
+      is_trusted_fhir_host?: boolean;
     }>("/api/auth/me"),
 
-  doctorLogin: (doctorName: string, accessCode: string) =>
-    jsonFetch<{ authenticated: boolean; doctor_name: string }>("/api/auth/login", {
+  doctorLogin: (doctorName: string | undefined, accessCode: string, hprId?: string) =>
+    jsonFetch<{ authenticated: boolean; doctor_name: string | null; hpr_id?: string | null }>("/api/auth/login", {
       method: "POST",
-      body: JSON.stringify({ doctor_name: doctorName, access_code: accessCode }),
+      body: JSON.stringify({
+        doctor_name: (doctorName || "").trim() || null,
+        hpr_id: (hprId || "").trim() || null,
+        access_code: accessCode,
+      }),
     }),
 
   doctorLogout: () =>
@@ -252,6 +279,11 @@ export const api = {
       method: "POST",
     }),
 
+  ayushCodesStatus: () => jsonFetch<AyushCodebookStatus>("/api/ayush-codes/status"),
+
+  searchAyushCodes: (q: string) =>
+    jsonFetch<DualCodeResolved[]>(`/api/ayush-codes?q=${encodeURIComponent(q)}`),
+
   patchSession: (
     sessionId: string,
     version: number,
@@ -259,6 +291,9 @@ export const api = {
       summary_json?: StructuredSummary;
       ocr_json?: OcrResponse;
       status?: PatientSession["status"];
+      dual_codes?: DualCodeRef[];
+      abha_address?: string | null;
+      vitals?: VitalsData;
     }
   ) =>
     jsonFetch<PatientSession>(`/api/sessions/${sessionId}`, {
@@ -292,10 +327,14 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  approveSession: (sessionId: string, version?: number) =>
+  approveSession: (sessionId: string, version?: number, signerName?: string, signerHprId?: string) =>
     jsonFetch<PatientSession>(`/api/sessions/${sessionId}/approve`, {
       method: "POST",
-      body: JSON.stringify({ version }),
+      body: JSON.stringify({
+        version,
+        ...(signerName !== undefined ? { signer_name: signerName } : {}),
+        ...(signerHprId !== undefined ? { signer_hpr_id: signerHprId } : {}),
+      }),
     }),
 
   deleteSession: (sessionId: string) =>
@@ -303,20 +342,31 @@ export const api = {
       method: "DELETE",
     }),
 
-  exportFhir: (sessionId: string, confirmPublicSandbox: boolean) =>
+  exportFhir: (
+    sessionId: string,
+    confirmPublicSandbox: boolean,
+    opts?: { includeAbha?: boolean; dryRun?: boolean }
+  ) =>
     jsonFetch<{
       ok: boolean;
+      dry_run?: boolean;
+      include_abha_applied?: boolean;
       bundle_id?: string;
       resource_locations?: string[];
       validated?: boolean;
       validation_issues?: unknown[];
       ocr_items_excluded?: { pending: number; rejected: number };
       bundle: Record<string, unknown>;
+      document_bundle?: Record<string, unknown>;
       server_response?: Record<string, unknown>;
       error?: string;
       operation_outcome?: unknown;
     }>(`/api/fhir/export/${sessionId}`, {
       method: "POST",
-      body: JSON.stringify({ confirm_public_sandbox: confirmPublicSandbox }),
+      body: JSON.stringify({
+        confirm_public_sandbox: confirmPublicSandbox,
+        include_abha: Boolean(opts?.includeAbha),
+        dry_run: Boolean(opts?.dryRun),
+      }),
     }),
 };

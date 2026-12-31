@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
@@ -22,6 +23,7 @@ import { ProvenanceBadge } from "../components/ProvenanceBadge";
 import { formatDoctorHeaderSubline } from "../utils/doctorFormat";
 import {
   applyQueueEvent,
+  computeLabTrends,
   mergeNoteConflicts,
   signBlockers,
   sortQueue,
@@ -42,6 +44,27 @@ import type {
 } from "../types";
 
 type EditCardId = "chief" | "socrates" | "ayurveda" | "history" | null;
+
+// Clinician-reviewable vital warning thresholds (amber) and red-flag thresholds (crimson)
+const VITAL_SPO2_RED_BELOW = 92;
+const VITAL_SPO2_AMBER_MAX = 94;
+const VITAL_TEMP_RED_AT = 40.0;
+const VITAL_TEMP_AMBER_MIN = 38.0;
+const VITAL_BP_SYS_RED_AT = 180;
+const VITAL_BP_SYS_AMBER_MIN = 140;
+const VITAL_BP_DIA_RED_AT = 120;
+const VITAL_BP_DIA_AMBER_MIN = 90;
+const VITAL_PULSE_RED_AT = 130;
+const VITAL_PULSE_AMBER_HIGH = 100;
+const VITAL_PULSE_AMBER_LOW = 50;
+
+function isAdultAgeClient(patientAge: string | null | undefined): boolean {
+  if (!patientAge) return false;
+  const v = patientAge.trim();
+  if (v === "18-30" || v === "31-45" || v === "46-60" || v === "61+") return true;
+  if (/^\d+$/.test(v)) return Number(v) >= 18;
+  return false;
+}
 
 function formatWaitShort(isoStart: string | null | undefined, nowMs: number): string {
   if (!isoStart) return "—";
@@ -98,7 +121,14 @@ export const DoctorDashboardPage: React.FC = () => {
   // Auth & Idle Lock & Server Config
   const [authenticated, setAuthenticated] = useState<boolean | null>(null);
   const [doctorName, setDoctorName] = useState("");
-  const [loginDoctorName, setLoginDoctorName] = useState("Dr. Sharma");
+  const [doctorHprId, setDoctorHprId] = useState("");
+  const [loginDoctorName, setLoginDoctorName] = useState("");
+  const [loginHprId, setLoginHprId] = useState("");
+  const [requireSignerName, setRequireSignerName] = useState(false);
+  const [signDialogOpen, setSignDialogOpen] = useState(false);
+  const [signDialogName, setSignDialogName] = useState("");
+  const [signDialogHpr, setSignDialogHpr] = useState("");
+  const [signDialogErr, setSignDialogErr] = useState<string | null>(null);
   const [accessCode, setAccessCode] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
   const [idleLockMinutes, setIdleLockMinutes] = useState<number>(10);
@@ -166,19 +196,56 @@ export const DoctorDashboardPage: React.FC = () => {
 
   // FHIR Export Modal
   const [isPublicFhir, setIsPublicFhir] = useState(true);
+  const [isTrustedFhirHost, setIsTrustedFhirHost] = useState(false);
+  const [includeAbha, setIncludeAbha] = useState(false);
   const [fhirModalOpen, setFhirModalOpen] = useState(false);
   const [confirmSandbox, setConfirmSandbox] = useState(false);
   const [fhirResult, setFhirResult] = useState<{
     ok: boolean;
+    dry_run?: boolean;
+    include_abha_applied?: boolean;
     bundle_id?: string;
     resource_locations?: string[];
     validated?: boolean;
     ocr_items_excluded?: { pending: number; rejected: number };
     bundle?: Record<string, unknown>;
+    document_bundle?: Record<string, unknown>;
     error?: string;
     operation_outcome?: unknown;
   } | null>(null);
   const fhirTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  // Ayush Dual Coding & ABHA Address
+  const [codebookStatus, setCodebookStatus] = useState<{
+    loaded: boolean;
+    codebook_version: string | null;
+    entry_count: number;
+    entries_with_tm2: number;
+  } | null>(null);
+  const [codeQuery, setCodeQuery] = useState("");
+  const [codeOptions, setCodeOptions] = useState<
+    Array<{
+      namaste_code: string;
+      namaste_term_sa: string;
+      namaste_term_en: string;
+      tm2_code?: string | null;
+      tm2_title?: string | null;
+    }>
+  >([]);
+  const [codeDropdownOpen, setCodeDropdownOpen] = useState(false);
+  const [codeHighlightIdx, setCodeHighlightIdx] = useState(0);
+  const [abhaDraft, setAbhaDraft] = useState("");
+  const [abhaErr, setAbhaErr] = useState<string | null>(null);
+
+  // OPD Vitals & Lab Trends
+  const [vitalSys, setVitalSys] = useState("");
+  const [vitalDia, setVitalDia] = useState("");
+  const [vitalSpo2, setVitalSpo2] = useState("");
+  const [vitalPulse, setVitalPulse] = useState("");
+  const [vitalTempInput, setVitalTempInput] = useState("");
+  const [vitalTempUnit, setVitalTempUnit] = useState<"C" | "F">("C");
+  const [vitalsErr, setVitalsErr] = useState<string | null>(null);
+  const [showAllTrends, setShowAllTrends] = useState(false);
 
   // Shared 30-second interval for wait timers (never re-sorts)
   useEffect(() => {
@@ -226,10 +293,13 @@ export const DoctorDashboardPage: React.FC = () => {
       .then((r) => {
         setAuthenticated(r.authenticated);
         if (r.doctor_name) setDoctorName(r.doctor_name);
+        if (r.hpr_id) setDoctorHprId(r.hpr_id);
+        setRequireSignerName(Boolean(r.require_signer_name));
         if (r.idle_lock_minutes) setIdleLockMinutes(r.idle_lock_minutes);
         setAllowSampleData(Boolean(r.allow_sample_data));
         setDemoMode(Boolean(r.demo_mode));
         if (typeof r.is_public_fhir === "boolean") setIsPublicFhir(r.is_public_fhir);
+        if (typeof r.is_trusted_fhir_host === "boolean") setIsTrustedFhirHost(r.is_trusted_fhir_host);
       })
       .catch(() => setAuthenticated(false));
     void api
@@ -413,21 +483,20 @@ export const DoctorDashboardPage: React.FC = () => {
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
-    if (!loginDoctorName.trim()) {
-      setAuthError("Please enter your name.");
-      return;
-    }
     try {
-      const res = await api.doctorLogin(loginDoctorName.trim(), accessCode);
+      const res = await api.doctorLogin(loginDoctorName.trim() || undefined, accessCode, loginHprId.trim() || undefined);
       setAuthenticated(true);
-      setDoctorName(res.doctor_name);
+      setDoctorName(res.doctor_name || "");
+      setDoctorHprId(res.hpr_id || "");
       setAccessCode("");
       lastActivityRef.current = Date.now();
       const me = await api.doctorAuthMe();
       if (me.idle_lock_minutes) setIdleLockMinutes(me.idle_lock_minutes);
+      setRequireSignerName(Boolean(me.require_signer_name));
       setAllowSampleData(Boolean(me.allow_sample_data));
       setDemoMode(Boolean(me.demo_mode));
       if (typeof me.is_public_fhir === "boolean") setIsPublicFhir(me.is_public_fhir);
+      if (typeof me.is_trusted_fhir_host === "boolean") setIsTrustedFhirHost(me.is_trusted_fhir_host);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : "Invalid credentials");
     }
@@ -437,7 +506,7 @@ export const DoctorDashboardPage: React.FC = () => {
     e.preventDefault();
     setReloginErr(null);
     try {
-      await api.doctorLogin(doctorName || loginDoctorName.trim() || "Doctor", reloginCode);
+      await api.doctorLogin(doctorName || loginDoctorName.trim() || undefined, reloginCode, doctorHprId || undefined);
       setReloginCode("");
       setReloginOpen(false);
       connMachineRef.current?.start();
@@ -455,7 +524,7 @@ export const DoctorDashboardPage: React.FC = () => {
     e.preventDefault();
     setUnlockError(null);
     try {
-      await api.doctorLogin(doctorName, unlockCode);
+      await api.doctorLogin(doctorName || undefined, unlockCode, doctorHprId || undefined);
       setUnlockCode("");
       setIsLocked(false);
       lastActivityRef.current = Date.now();
@@ -598,7 +667,7 @@ export const DoctorDashboardPage: React.FC = () => {
     }
   };
 
-  const executeApprove = async (alsoAcknowledge = false) => {
+  const executeApprove = async (alsoAcknowledge = false, signerNameOverride?: string, signerHprOverride?: string) => {
     if (!selectedSession) return;
     const sid = selectedSession.id;
     setBusyAction(true);
@@ -616,7 +685,10 @@ export const DoctorDashboardPage: React.FC = () => {
         setDirtyFields(new Set());
         setEditingCard(null);
       }
-      await enqueueSessionMutation(sid, (ver) => api.approveSession(sid, ver));
+      await enqueueSessionMutation(sid, (ver) =>
+        api.approveSession(sid, ver, signerNameOverride, signerHprOverride)
+      );
+      setSignDialogOpen(false);
       setActionMsg("Encounter approved & signed.");
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -643,7 +715,26 @@ export const DoctorDashboardPage: React.FC = () => {
       setActionErr("Resolve all sign blockers below before signing.");
       return;
     }
-    void executeApprove(false);
+    setSignDialogName(doctorName);
+    setSignDialogHpr(doctorHprId);
+    setSignDialogErr(null);
+    setSignDialogOpen(true);
+  };
+
+  const handleConfirmSignDialog = (e: React.FormEvent) => {
+    e.preventDefault();
+    setSignDialogErr(null);
+    const nameTrimmed = signDialogName.trim();
+    const hprTrimmed = signDialogHpr.trim();
+    if (requireSignerName && !nameTrimmed) {
+      setSignDialogErr("Signer name is required before signing.");
+      return;
+    }
+    if (hprTrimmed && (hprTrimmed.length > 40 || !/^[A-Za-z0-9\-/ ]+$/.test(hprTrimmed))) {
+      setSignDialogErr("HPR ID must be <= 40 characters (letters, digits, '-', '/', spaces).");
+      return;
+    }
+    void executeApprove(false, nameTrimmed, hprTrimmed);
   };
 
   const handleAcknowledge = async () => {
@@ -756,12 +847,26 @@ export const DoctorDashboardPage: React.FC = () => {
     });
   };
 
+  const loadFhirPreview = async (sid: string, withAbha: boolean) => {
+    try {
+      const res = await api.exportFhir(sid, false, {
+        includeAbha: isTrustedFhirHost ? withAbha : false,
+        dryRun: true,
+      });
+      setFhirResult(res);
+    } catch {
+      // ignore preview errors
+    }
+  };
+
   const handleRunFhirExport = async () => {
     if (!selectedSession) return;
     setBusyAction(true);
     setActionErr(null);
     try {
-      const res = await api.exportFhir(selectedSession.id, confirmSandbox);
+      const res = await api.exportFhir(selectedSession.id, confirmSandbox, {
+        includeAbha: isTrustedFhirHost ? includeAbha : false,
+      });
       setFhirResult(res);
       await fetchSessions();
     } catch (err) {
@@ -774,14 +879,173 @@ export const DoctorDashboardPage: React.FC = () => {
     }
   };
 
-  const downloadBundleJson = (bundle: Record<string, unknown>, token: string) => {
+  const downloadBundleJson = (bundle: Record<string, unknown>, token: string, suffix = "fhir-r4-bundle") => {
     const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `${token}-fhir-r4-bundle.json`;
+    a.download = `${token}-${suffix}.json`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  // Load codebook status on auth
+  useEffect(() => {
+    if (!authenticated) return;
+    void api
+      .ayushCodesStatus()
+      .then((st) => setCodebookStatus(st))
+      .catch(() => setCodebookStatus({ loaded: false, codebook_version: null, entry_count: 0, entries_with_tm2: 0 }));
+  }, [authenticated]);
+
+  // Sync ABHA draft & Vitals on session selection
+  useEffect(() => {
+    setAbhaDraft(selectedSession?.abha_address || "");
+    setAbhaErr(null);
+    const vt = selectedSession?.vitals_json;
+    setVitalSys(vt?.bp_systolic != null ? String(vt.bp_systolic) : "");
+    setVitalDia(vt?.bp_diastolic != null ? String(vt.bp_diastolic) : "");
+    setVitalSpo2(vt?.spo2 != null ? String(vt.spo2) : "");
+    setVitalPulse(vt?.pulse_bpm != null ? String(vt.pulse_bpm) : "");
+    if (vt?.temp_c != null) {
+      setVitalTempInput(
+        vitalTempUnit === "F" ? ((vt.temp_c * 9) / 5 + 32).toFixed(1) : String(vt.temp_c)
+      );
+    } else {
+      setVitalTempInput("");
+    }
+    setVitalsErr(null);
+    setShowAllTrends(false);
+  }, [selectedSession?.id, selectedSession?.abha_address, selectedSession?.vitals_json]);
+
+  const handleToggleTempUnit = (nextUnit: "C" | "F") => {
+    if (nextUnit === vitalTempUnit) return;
+    const num = Number(vitalTempInput);
+    if (vitalTempInput.trim() && Number.isFinite(num)) {
+      const converted = nextUnit === "F" ? (num * 9) / 5 + 32 : ((num - 32) * 5) / 9;
+      setVitalTempInput(converted.toFixed(1));
+    }
+    setVitalTempUnit(nextUnit);
+  };
+
+  const handleSaveVitals = async () => {
+    if (!selectedSession || !canEditOrSign) return;
+    setVitalsErr(null);
+    const parseOptInt = (raw: string) => (raw.trim() ? Number(raw.trim()) : null);
+    const sysVal = parseOptInt(vitalSys);
+    const diaVal = parseOptInt(vitalDia);
+    const spo2Val = parseOptInt(vitalSpo2);
+    const pulseVal = parseOptInt(vitalPulse);
+    let tempC: number | null = null;
+    if (vitalTempInput.trim()) {
+      const rawT = Number(vitalTempInput.trim());
+      if (!Number.isFinite(rawT)) {
+        setVitalsErr("Invalid temperature value.");
+        return;
+      }
+      tempC = vitalTempUnit === "F" ? Number((((rawT - 32) * 5) / 9).toFixed(1)) : Number(rawT.toFixed(1));
+    }
+    if (
+      [sysVal, diaVal, spo2Val, pulseVal].some((x) => x !== null && (!Number.isFinite(x) || !Number.isInteger(x)))
+    ) {
+      setVitalsErr("BP, SpO2, and Pulse must be whole numbers.");
+      return;
+    }
+    try {
+      await enqueueSessionMutation(selectedSession.id, (ver) =>
+        api.patchSession(selectedSession.id, ver, {
+          vitals: {
+            bp_systolic: sysVal,
+            bp_diastolic: diaVal,
+            spo2: spo2Val,
+            pulse_bpm: pulseVal,
+            temp_c: tempC,
+          },
+        })
+      );
+      setActionMsg("OPD vitals saved.");
+    } catch (err) {
+      setVitalsErr(err instanceof Error ? err.message : "Failed to save vitals");
+    }
+  };
+
+  // Debounced 200ms Ayush code search
+  useEffect(() => {
+    if (!authenticated || !codebookStatus?.loaded) {
+      setCodeOptions([]);
+      return;
+    }
+    const q = codeQuery.trim();
+    if (q.length < 2) {
+      setCodeOptions([]);
+      setCodeDropdownOpen(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void api
+        .searchAyushCodes(q)
+        .then((rows) => {
+          setCodeOptions(rows);
+          setCodeHighlightIdx(0);
+          setCodeDropdownOpen(rows.length > 0);
+        })
+        .catch(() => setCodeOptions([]));
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [authenticated, codebookStatus?.loaded, codeQuery]);
+
+  const handleAddDualCode = async (item: { namaste_code: string; tm2_code?: string | null }) => {
+    if (!selectedSession || !canEditOrSign) return;
+    const current = selectedSession.dual_codes_json || [];
+    if (current.some((c) => c.namaste_code === item.namaste_code)) {
+      setCodeQuery("");
+      setCodeDropdownOpen(false);
+      return;
+    }
+    if (current.length >= 10) {
+      setActionErr("Maximum 10 clinical codes per session.");
+      return;
+    }
+    const next = [...current, { namaste_code: item.namaste_code, tm2_code: item.tm2_code ?? null }];
+    setCodeQuery("");
+    setCodeDropdownOpen(false);
+    try {
+      await enqueueSessionMutation(selectedSession.id, (ver) =>
+        api.patchSession(selectedSession.id, ver, { dual_codes: next })
+      );
+    } catch (err) {
+      setActionErr(err instanceof Error ? err.message : "Failed to save clinical code");
+    }
+  };
+
+  const handleRemoveDualCode = async (namasteCode: string) => {
+    if (!selectedSession || !canEditOrSign) return;
+    const next = (selectedSession.dual_codes_json || []).filter((c) => c.namaste_code !== namasteCode);
+    try {
+      await enqueueSessionMutation(selectedSession.id, (ver) =>
+        api.patchSession(selectedSession.id, ver, { dual_codes: next })
+      );
+    } catch (err) {
+      setActionErr(err instanceof Error ? err.message : "Failed to remove clinical code");
+    }
+  };
+
+  const handleSaveAbha = async () => {
+    if (!selectedSession || !canEditOrSign) return;
+    setAbhaErr(null);
+    const trimmed = abhaDraft.trim().toLowerCase();
+    if (trimmed && !/^[a-z0-9._]{4,}@[a-z]{2,}$/i.test(trimmed)) {
+      setAbhaErr("Invalid ABHA address (e.g. name@abdm).");
+      return;
+    }
+    try {
+      await enqueueSessionMutation(selectedSession.id, (ver) =>
+        api.patchSession(selectedSession.id, ver, { abha_address: trimmed || null })
+      );
+      setActionMsg(trimmed ? "ABHA address saved." : "ABHA address cleared.");
+    } catch (err) {
+      setAbhaErr(err instanceof Error ? err.message : "Failed to save ABHA address");
+    }
   };
 
   if (authenticated === null) {
@@ -810,14 +1074,25 @@ export const DoctorDashboardPage: React.FC = () => {
           </div>
 
           <label className="flex flex-col gap-1 text-[13px] font-medium text-[#0F172A]">
-            Doctor Name
+            Doctor Name (optional)
             <input
               type="text"
               value={loginDoctorName}
               onChange={(e) => setLoginDoctorName(e.target.value)}
               placeholder="e.g. Dr. Sharma"
-              required
               autoFocus
+              className="h-10 px-3 rounded-md border border-[#8C857B] text-sm text-[#0F172A] focus:outline-2 focus:outline-[#0F766E]"
+            />
+          </label>
+
+          <label className="flex flex-col gap-1 text-[13px] font-medium text-[#0F172A]">
+            HPR ID / Registration No. (optional)
+            <input
+              type="text"
+              value={loginHprId}
+              onChange={(e) => setLoginHprId(e.target.value)}
+              placeholder="e.g. HPR-12-3456"
+              maxLength={40}
               className="h-10 px-3 rounded-md border border-[#8C857B] text-sm text-[#0F172A] focus:outline-2 focus:outline-[#0F766E]"
             />
           </label>
@@ -1335,7 +1610,9 @@ export const DoctorDashboardPage: React.FC = () => {
                       onClick={() => {
                         setFhirResult(null);
                         setConfirmSandbox(false);
+                        setIncludeAbha(false);
                         setFhirModalOpen(true);
+                        void loadFhirPreview(selectedSession.id, false);
                       }}
                       disabled={busyAction}
                       className="h-9 px-4 rounded-md bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-semibold"
@@ -1444,10 +1721,18 @@ export const DoctorDashboardPage: React.FC = () => {
                 )}
 
                 {/* Status Strip (Emerald Signed + Copy Hash or Amber Draft) */}
-                {selectedSession.approved_by ? (
+                {selectedSession.status === "approved" || selectedSession.status === "exported" ? (
                   <div className="px-3.5 py-2 rounded-md bg-[#ECFDF5] text-[#065F46] text-xs font-medium tabular-nums flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      Signed by {selectedSession.approved_by} ·{" "}
+                      {selectedSession.signed_by_name || selectedSession.approved_by ? (
+                        <>
+                          Signed by {selectedSession.signed_by_name || selectedSession.approved_by}
+                          {selectedSession.signed_by_hpr_id ? ` · HPR ${selectedSession.signed_by_hpr_id}` : ""} ·
+                          self-declared, not verified against the HPR ·{" "}
+                        </>
+                      ) : (
+                        <>Signed (access-code session, no name recorded) · </>
+                      )}
                       {selectedSession.approved_at ? new Date(selectedSession.approved_at).toLocaleString() : ""} ·{" "}
                       <span className="font-mono">{selectedSession.content_hash?.slice(0, 12)}</span>
                     </div>
@@ -1480,6 +1765,205 @@ export const DoctorDashboardPage: React.FC = () => {
                     {actionErr}
                   </div>
                 )}
+
+                {/* OPD Vitals Strip */}
+                {(() => {
+                  const vt = selectedSession.vitals_json;
+                  const adult = isAdultAgeClient(selectedSession.patient_age);
+                  const spo2Sev =
+                    vt?.spo2 != null
+                      ? vt.spo2 < VITAL_SPO2_RED_BELOW
+                        ? "red"
+                        : vt.spo2 <= VITAL_SPO2_AMBER_MAX
+                        ? "amber"
+                        : null
+                      : null;
+                  const tempSev =
+                    vt?.temp_c != null
+                      ? vt.temp_c >= VITAL_TEMP_RED_AT
+                        ? "red"
+                        : vt.temp_c >= VITAL_TEMP_AMBER_MIN
+                        ? "amber"
+                        : null
+                      : null;
+                  const bpSev =
+                    adult && (vt?.bp_systolic != null || vt?.bp_diastolic != null)
+                      ? (vt?.bp_systolic ?? 0) >= VITAL_BP_SYS_RED_AT || (vt?.bp_diastolic ?? 0) >= VITAL_BP_DIA_RED_AT
+                        ? "red"
+                        : (vt?.bp_systolic ?? 0) >= VITAL_BP_SYS_AMBER_MIN || (vt?.bp_diastolic ?? 0) >= VITAL_BP_DIA_AMBER_MIN
+                        ? "amber"
+                        : null
+                      : null;
+                  const pulseSev =
+                    adult && vt?.pulse_bpm != null
+                      ? vt.pulse_bpm >= VITAL_PULSE_RED_AT
+                        ? "red"
+                        : vt.pulse_bpm >= VITAL_PULSE_AMBER_HIGH || vt.pulse_bpm < VITAL_PULSE_AMBER_LOW
+                        ? "amber"
+                        : null
+                      : null;
+
+                  const sevBadge = (sev: "red" | "amber" | null) =>
+                    sev === "red" ? (
+                      <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-[#B91C1C]">
+                        <AlertTriangle className="w-3 h-3" /> RED FLAG
+                      </span>
+                    ) : sev === "amber" ? (
+                      <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-[#92400E]">
+                        <AlertTriangle className="w-3 h-3" /> Abnormal
+                      </span>
+                    ) : null;
+
+                  return (
+                    <section className="rounded-lg border border-[#E5DCD3] overflow-hidden">
+                      <div className="bg-[#FAF8F5] px-3.5 py-2 border-b border-[#E5DCD3] flex flex-wrap items-center justify-between gap-2">
+                        <h2 className="text-[11px] uppercase font-semibold tracking-wider text-[#475569]">
+                          OPD VITALS
+                        </h2>
+                        <div className="flex items-center gap-2">
+                          {vt?.recorded_at && (
+                            <span className="text-[11px] text-[#475569] tabular-nums">
+                              Recorded {new Date(vt.recorded_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                            </span>
+                          )}
+                          {canEditOrSign && (
+                            <button
+                              type="button"
+                              onClick={() => void handleSaveVitals()}
+                              className="h-7 px-2.5 rounded border border-[#8C857B] bg-white text-xs font-semibold text-[#0F172A]"
+                            >
+                              Save Vitals
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="bg-white p-3.5 space-y-2">
+                        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs tabular-nums">
+                          <div className="flex flex-col gap-1">
+                            <span className="text-[11px] font-medium text-[#475569] flex items-center gap-1.5">
+                              BP (mmHg) {sevBadge(bpSev)}
+                            </span>
+                            {canEditOrSign ? (
+                              <div className="flex items-center gap-1">
+                                <input
+                                  type="number"
+                                  aria-label="BP Systolic"
+                                  placeholder="Sys"
+                                  value={vitalSys}
+                                  onChange={(e) => setVitalSys(e.target.value)}
+                                  className="w-16 h-8 px-2 rounded border border-[#8C857B] text-xs"
+                                />
+                                <span>/</span>
+                                <input
+                                  type="number"
+                                  aria-label="BP Diastolic"
+                                  placeholder="Dia"
+                                  value={vitalDia}
+                                  onChange={(e) => setVitalDia(e.target.value)}
+                                  className="w-16 h-8 px-2 rounded border border-[#8C857B] text-xs"
+                                />
+                              </div>
+                            ) : (
+                              <span className="text-sm font-medium text-[#0F172A]">
+                                {vt?.bp_systolic != null || vt?.bp_diastolic != null
+                                  ? `${vt?.bp_systolic ?? "—"}/${vt?.bp_diastolic ?? "—"} mmHg`
+                                  : "—"}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-col gap-1">
+                            <span className="text-[11px] font-medium text-[#475569] flex items-center gap-1.5">
+                              SpO2 (%) {sevBadge(spo2Sev)}
+                            </span>
+                            {canEditOrSign ? (
+                              <input
+                                type="number"
+                                aria-label="SpO2"
+                                placeholder="98"
+                                value={vitalSpo2}
+                                onChange={(e) => setVitalSpo2(e.target.value)}
+                                className="w-20 h-8 px-2 rounded border border-[#8C857B] text-xs"
+                              />
+                            ) : (
+                              <span className="text-sm font-medium text-[#0F172A]">
+                                {vt?.spo2 != null ? `${vt.spo2}%` : "—"}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-col gap-1">
+                            <span className="text-[11px] font-medium text-[#475569] flex items-center gap-1.5">
+                              Pulse (bpm) {sevBadge(pulseSev)}
+                            </span>
+                            {canEditOrSign ? (
+                              <input
+                                type="number"
+                                aria-label="Pulse bpm"
+                                placeholder="76"
+                                value={vitalPulse}
+                                onChange={(e) => setVitalPulse(e.target.value)}
+                                className="w-20 h-8 px-2 rounded border border-[#8C857B] text-xs"
+                              />
+                            ) : (
+                              <span className="text-sm font-medium text-[#0F172A]">
+                                {vt?.pulse_bpm != null ? `${vt.pulse_bpm} bpm` : "—"}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-col gap-1">
+                            <span className="text-[11px] font-medium text-[#475569] flex items-center gap-1.5">
+                              Temp {sevBadge(tempSev)}
+                            </span>
+                            {canEditOrSign ? (
+                              <div className="flex items-center gap-1">
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  aria-label="Temperature"
+                                  placeholder={vitalTempUnit === "C" ? "37.0" : "98.6"}
+                                  value={vitalTempInput}
+                                  onChange={(e) => setVitalTempInput(e.target.value)}
+                                  className="w-20 h-8 px-2 rounded border border-[#8C857B] text-xs"
+                                />
+                                <div className="inline-flex rounded border border-[#8C857B] overflow-hidden">
+                                  {(["C", "F"] as const).map((u) => (
+                                    <button
+                                      key={u}
+                                      type="button"
+                                      onClick={() => handleToggleTempUnit(u)}
+                                      className={`h-8 px-2 text-[11px] font-semibold ${
+                                        vitalTempUnit === u ? "bg-[#0F172A] text-white" : "bg-white text-[#475569]"
+                                      }`}
+                                    >
+                                      °{u}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="text-sm font-medium text-[#0F172A]">
+                                {vt?.temp_c != null ? `${vt.temp_c.toFixed(1)} °C` : "—"}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {!adult && (
+                          <p className="text-[11px] text-[#475569]">
+                            Adult BP and pulse thresholds not applied (age under 18 or not recorded). Review manually.
+                          </p>
+                        )}
+                        {vitalsErr && (
+                          <p className="text-xs font-semibold text-[#B91C1C]" role="alert">
+                            {vitalsErr}
+                          </p>
+                        )}
+                      </div>
+                    </section>
+                  );
+                })()}
 
                 {/* 409 Conflict Merge Panel */}
                 {(fieldConflicts.length > 0 || (conflictDiffs && conflictDiffs.length > 0)) && (
@@ -1843,6 +2327,165 @@ export const DoctorDashboardPage: React.FC = () => {
                       ))}
                     </tbody>
                   </table>
+                </section>
+
+                {/* CARD 3b: Clinical Coding (NAMASTE · ICD-11 TM2) & ABHA Address */}
+                <section className="rounded-lg border border-[#E5DCD3] overflow-hidden">
+                  <div className="bg-[#FAF8F5] px-3.5 py-2 border-b border-[#E5DCD3] flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="text-[11px] uppercase font-semibold tracking-wider text-[#475569]">
+                      CLINICAL CODING (NAMASTE · ICD-11 TM2)
+                    </h2>
+                    <span className="text-[11px] font-medium text-[#475569]">
+                      Doctor-selected only, not AI-generated
+                    </span>
+                  </div>
+                  <div className="bg-white p-3.5 flex flex-col gap-3">
+                    {!codebookStatus?.loaded ? (
+                      <div className="text-xs text-[#475569] bg-[#FAF8F5] border border-[#E5DCD3] rounded-md px-3 py-2">
+                        Coding codebook not installed.
+                        {import.meta.env.VITE_ENABLE_DEBUG === "true" &&
+                          typeof window !== "undefined" &&
+                          new URLSearchParams(window.location.search).get("debug") === "1" && (
+                            <span className="block mt-1 font-mono text-[11px]">
+                              Run: python scripts/build_ayush_codebook.py
+                            </span>
+                          )}
+                      </div>
+                    ) : (
+                      <div className="relative">
+                        <input
+                          type="text"
+                          role="combobox"
+                          aria-expanded={codeDropdownOpen}
+                          aria-controls="ayush-code-listbox"
+                          aria-activedescendant={
+                            codeDropdownOpen && codeOptions[codeHighlightIdx]
+                              ? `ayush-opt-${codeOptions[codeHighlightIdx].namaste_code}`
+                              : undefined
+                          }
+                          disabled={!canEditOrSign}
+                          value={codeQuery}
+                          onChange={(e) => setCodeQuery(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (!codeDropdownOpen || codeOptions.length === 0) return;
+                            if (e.key === "ArrowDown") {
+                              e.preventDefault();
+                              setCodeHighlightIdx((i) => Math.min(codeOptions.length - 1, i + 1));
+                            } else if (e.key === "ArrowUp") {
+                              e.preventDefault();
+                              setCodeHighlightIdx((i) => Math.max(0, i - 1));
+                            } else if (e.key === "Enter") {
+                              e.preventDefault();
+                              const chosen = codeOptions[codeHighlightIdx];
+                              if (chosen) void handleAddDualCode(chosen);
+                            } else if (e.key === "Escape") {
+                              setCodeDropdownOpen(false);
+                            }
+                          }}
+                          placeholder="Search NAMASTE or TM2 code / term (min 2 chars)…"
+                          className="w-full h-9 px-3 rounded-md border border-[#8C857B] text-xs text-[#0F172A] disabled:bg-[#FAF8F5]"
+                        />
+                        {codeDropdownOpen && codeOptions.length > 0 && (
+                          <ul
+                            id="ayush-code-listbox"
+                            role="listbox"
+                            className="absolute z-30 left-0 right-0 mt-1 max-h-52 overflow-y-auto bg-white border border-[#8C857B] rounded-md shadow-lg divide-y divide-[#E5DCD3]"
+                          >
+                            {codeOptions.map((opt, idx) => (
+                              <li
+                                key={opt.namaste_code}
+                                id={`ayush-opt-${opt.namaste_code}`}
+                                role="option"
+                                aria-selected={idx === codeHighlightIdx}
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  void handleAddDualCode(opt);
+                                }}
+                                className={`px-3 py-2 text-xs cursor-pointer flex items-center justify-between gap-2 ${
+                                  idx === codeHighlightIdx ? "bg-[#FAF4EE]" : "hover:bg-[#FAF8F5]"
+                                }`}
+                              >
+                                <span className="font-medium text-[#0F172A]">
+                                  NAMASTE {opt.namaste_code} ·{" "}
+                                  {opt.tm2_code ? `TM2 ${opt.tm2_code}` : "no TM2 equivalent published"} ·{" "}
+                                  {opt.namaste_term_en || opt.namaste_term_sa}
+                                </span>
+                                {opt.tm2_title && (
+                                  <span className="text-[11px] text-[#475569] truncate max-w-[40%]">
+                                    {opt.tm2_title}
+                                  </span>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
+
+                    {(selectedSession.dual_codes_resolved || []).length === 0 ? (
+                      <div className="text-xs text-[#475569]">No clinical codes selected.</div>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {(selectedSession.dual_codes_resolved || []).map((dc) => (
+                          <span
+                            key={dc.namaste_code}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[#E5DCD3] bg-[#FAF8F5] text-xs text-[#0F172A]"
+                          >
+                            <span>
+                              NAMASTE {dc.namaste_code} ·{" "}
+                              {dc.tm2_code ? `TM2 ${dc.tm2_code}` : "no TM2 equivalent published"} ·{" "}
+                              {dc.namaste_term_en || dc.namaste_term_sa}
+                            </span>
+                            {canEditOrSign && (
+                              <button
+                                type="button"
+                                onClick={() => void handleRemoveDualCode(dc.namaste_code)}
+                                aria-label={`Remove ${dc.namaste_code}`}
+                                className="text-[#475569] hover:text-[#B91C1C] font-bold px-1"
+                              >
+                                ×
+                              </button>
+                            )}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Optional ABHA address (doctor-editable while draft) */}
+                    <div className="pt-2 border-t border-[#E5DCD3] flex flex-wrap items-center gap-2">
+                      <label className="text-xs font-medium text-[#0F172A]" htmlFor="abha-address-input">
+                        ABHA Address (optional):
+                      </label>
+                      {canEditOrSign ? (
+                        <>
+                          <input
+                            id="abha-address-input"
+                            type="text"
+                            value={abhaDraft}
+                            onChange={(e) => setAbhaDraft(e.target.value)}
+                            placeholder="e.g. patient@abdm"
+                            className="h-8 px-2.5 rounded border border-[#8C857B] text-xs text-[#0F172A] w-52"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void handleSaveAbha()}
+                            className="h-8 px-2.5 rounded border border-[#8C857B] bg-white text-xs font-semibold text-[#0F172A]"
+                          >
+                            Save ABHA
+                          </button>
+                        </>
+                      ) : (
+                        <span className="text-xs text-[#0F172A] font-mono">
+                          {selectedSession.abha_address || "Not recorded"}
+                        </span>
+                      )}
+                      {abhaErr && <span className="text-xs text-[#B91C1C] font-semibold">{abhaErr}</span>}
+                    </div>
+
+                    <div className="text-[11px] text-[#475569]">
+                      ICD-11 TM2 titles © WHO (CC BY-ND 3.0 IGO), kept verbatim.
+                    </div>
+                  </div>
                 </section>
 
                 {/* CARD 4: Past History, Allergies & Current Medications */}
@@ -2250,6 +2893,53 @@ export const DoctorDashboardPage: React.FC = () => {
                     </div>
                   )}
                 </section>
+
+                {/* CARD 6: Lab Trends */}
+                {(() => {
+                  const { trends, unverifiedCount } = computeLabTrends(selectedSession.ocr_json.documents);
+                  const visibleTrends = showAllTrends ? trends : trends.slice(0, 6);
+                  return (
+                    <section className="rounded-lg border border-[#E5DCD3] overflow-hidden">
+                      <div className="bg-[#FAF8F5] px-3.5 py-2 border-b border-[#E5DCD3] flex flex-wrap items-center justify-between gap-2">
+                        <h2 className="text-[11px] uppercase font-semibold tracking-wider text-[#475569]">
+                          LAB TRENDS (VERIFIED RESULTS)
+                        </h2>
+                        {unverifiedCount > 0 && (
+                          <span className="text-[11px] font-medium text-[#92400E]">
+                            {unverifiedCount} unverified results not included
+                          </span>
+                        )}
+                      </div>
+                      <div className="bg-white p-3.5 text-xs space-y-2">
+                        {trends.length === 0 ? (
+                          <div className="text-[#475569]">
+                            No multi-date verified numeric lab trends available.
+                          </div>
+                        ) : (
+                          <>
+                            <ul className="divide-y divide-[#E5DCD3]">
+                              {visibleTrends.map((tr) => (
+                                <li key={tr.key} className="py-1.5 flex flex-wrap items-center justify-between gap-2 tabular-nums">
+                                  <span className="font-medium text-[#0F172A]">{tr.deltaText}</span>
+                                  <span className="text-[11px] text-[#475569]">{tr.dateRange}</span>
+                                </li>
+                              ))}
+                            </ul>
+                            {trends.length > 6 && (
+                              <button
+                                type="button"
+                                onClick={() => setShowAllTrends((v) => !v)}
+                                className="text-xs font-semibold text-[#0F766E] underline"
+                              >
+                                {showAllTrends ? "Show fewer" : `Show all (${trends.length})`}
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </section>
+                  );
+                })()}
               </div>
             </div>
           )}
@@ -2517,7 +3207,7 @@ export const DoctorDashboardPage: React.FC = () => {
             <div className="p-5 overflow-y-auto flex flex-col gap-4">
               {isPublicFhir && (
                 <div className="p-3.5 rounded-md bg-[#FFFBEB] border border-[#FCD34D] text-[#92400E] text-xs">
-                  <strong>Public Sandbox Notice:</strong> <code>hapi.fhir.org</code> is a public FHIR R4 sandbox.
+                  <strong>Public Sandbox Notice:</strong> <code>hapi.fhir.org</code> / unlisted hosts are treated as public FHIR R4 sandboxes.
                   Export demo data only.
                   <label className="mt-2 flex items-center gap-2 font-semibold cursor-pointer">
                     <input
@@ -2530,6 +3220,26 @@ export const DoctorDashboardPage: React.FC = () => {
                   </label>
                 </div>
               )}
+
+              <div className="p-3 rounded-md bg-[#FAF8F5] border border-[#E5DCD3] text-xs text-[#0F172A]">
+                <label className="flex items-center gap-2 font-semibold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={isTrustedFhirHost ? includeAbha : false}
+                    disabled={!isTrustedFhirHost}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setIncludeAbha(next);
+                      void loadFhirPreview(selectedSession.id, next);
+                    }}
+                    className="w-4 h-4 accent-[#0F766E]"
+                  />
+                  <span>Include ABHA address</span>
+                </label>
+                {!isTrustedFhirHost && (
+                  <p className="mt-1 text-[11px] text-[#475569]">ABHA omitted for public sandbox</p>
+                )}
+              </div>
 
               {fhirResult && (
                 <div
@@ -2571,7 +3281,7 @@ export const DoctorDashboardPage: React.FC = () => {
               )}
             </div>
 
-            <div className="px-5 py-3 border-t border-[#E5DCD3] flex items-center justify-end gap-2 bg-[#FAF8F5]">
+            <div className="px-5 py-3 border-t border-[#E5DCD3] flex flex-wrap items-center justify-end gap-2 bg-[#FAF8F5]">
               {fhirResult?.bundle && (
                 <button
                   type="button"
@@ -2580,6 +3290,18 @@ export const DoctorDashboardPage: React.FC = () => {
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span>Download JSON</span>
+                </button>
+              )}
+              {fhirResult?.document_bundle && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadBundleJson(fhirResult.document_bundle!, selectedSession.token, "abdm-document-bundle")
+                  }
+                  className="h-9 px-3.5 rounded-md border border-[#8C857B] bg-white text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>ABDM Document Bundle</span>
                 </button>
               )}
               <button
@@ -2592,6 +3314,74 @@ export const DoctorDashboardPage: React.FC = () => {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Sign Confirmation Dialog */}
+      {signDialogOpen && selectedSession && (
+        <div
+          className="fixed inset-0 z-50 bg-[#0F172A]/60 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Approve and sign encounter"
+        >
+          <form
+            onSubmit={handleConfirmSignDialog}
+            className="w-full max-w-md bg-white rounded-lg border border-[#E5DCD3] shadow-lg p-5 flex flex-col gap-3"
+          >
+            <h2 className="text-sm font-bold text-[#0F172A]">Approve &amp; Sign Encounter ({selectedSession.token})</h2>
+            <p className="text-xs text-[#475569]">
+              {signDialogName.trim()
+                ? `Signing as ${signDialogName.trim()}${signDialogHpr.trim() ? ` · ${signDialogHpr.trim()}` : ""}`
+                : requireSignerName
+                ? "Enter your clinician name to sign."
+                : "Signing (access-code session, no name recorded)"}
+            </p>
+            <label className="flex flex-col gap-1 text-xs font-medium text-[#0F172A]">
+              Signer Name {requireSignerName ? "(required)" : "(optional)"}
+              <input
+                type="text"
+                value={signDialogName}
+                onChange={(e) => setSignDialogName(e.target.value)}
+                placeholder="e.g. Dr. Sharma"
+                required={requireSignerName}
+                autoFocus
+                className="h-9 px-3 rounded-md border border-[#8C857B] text-sm text-[#0F172A]"
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-xs font-medium text-[#0F172A]">
+              HPR ID / Registration No. (optional)
+              <input
+                type="text"
+                value={signDialogHpr}
+                onChange={(e) => setSignDialogHpr(e.target.value)}
+                placeholder="e.g. HPR-12-3456"
+                maxLength={40}
+                className="h-9 px-3 rounded-md border border-[#8C857B] text-sm text-[#0F172A]"
+              />
+            </label>
+            {signDialogErr && (
+              <p className="text-xs font-semibold text-[#B91C1C]" role="alert">
+                {signDialogErr}
+              </p>
+            )}
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setSignDialogOpen(false)}
+                className="h-9 px-3.5 rounded-md border border-[#8C857B] text-xs font-semibold text-[#0F172A]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busyAction}
+                className="h-9 px-4 rounded-md bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-40 text-white text-xs font-semibold"
+              >
+                {busyAction ? "Signing…" : "Confirm & Sign"}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

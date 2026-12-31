@@ -48,10 +48,36 @@ class Settings:
             self.allow_sample_data: bool = allow_raw.lower() in ("1", "true", "yes")
         else:
             enable_raw = os.getenv("ENABLE_SAMPLE_DATA", "").strip()
+            if enable_raw:
+                logger.warning(
+                    "ENABLE_SAMPLE_DATA is deprecated; use ALLOW_SAMPLE_DATA instead."
+                )
             self.allow_sample_data = (
                 enable_raw.lower() in ("1", "true", "yes") if enable_raw else self.demo_mode
             )
         self.enable_sample_data: bool = self.allow_sample_data
+        self.require_signer_name: bool = (
+            os.getenv("REQUIRE_SIGNER_NAME", "false").strip().lower() in ("1", "true", "yes")
+        )
+        trusted_raw = os.getenv("FHIR_TRUSTED_HOSTS", "").strip()
+        self.fhir_trusted_hosts: list[str] = [
+            h.strip().lower() for h in trusted_raw.split(",") if h.strip()
+        ]
+        self.namaste_codesystem_uri: str = (
+            os.getenv("NAMASTE_CODESYSTEM_URI", "https://ayush.gov.in/fhir/CodeSystem/namaste").strip()
+            or "https://ayush.gov.in/fhir/CodeSystem/namaste"
+        )
+        self.facility_name: str = (
+            os.getenv("FACILITY_NAME", "Vaani Sutra OPD Clinic").strip() or "Vaani Sutra OPD Clinic"
+        )
+        try:
+            self.token_pause_max_sec: int = max(5, int(os.getenv("TOKEN_PAUSE_MAX_SEC", "30").strip() or "30"))
+        except ValueError:
+            self.token_pause_max_sec = 30
+        self.ayush_codebook_path: str = os.getenv(
+            "AYUSH_CODEBOOK_PATH",
+            str(Path(__file__).resolve().parent / "data" / "ayush_dual_codes.json"),
+        ).strip()
         try:
             self.sse_heartbeat_sec: float = max(0.05, float(os.getenv("SSE_HEARTBEAT_SEC", "15").strip() or "15"))
         except ValueError:
@@ -72,7 +98,16 @@ class Settings:
 
     @property
     def is_public_fhir(self) -> bool:
-        return "hapi.fhir.org" in self.fhir_base_url.lower()
+        return not self.is_trusted_fhir_host
+
+    @property
+    def is_trusted_fhir_host(self) -> bool:
+        from urllib.parse import urlparse
+
+        host = (urlparse(self.fhir_base_url).hostname or "").lower()
+        if not host or host == "hapi.fhir.org" or host.endswith(".hapi.fhir.org"):
+            return False
+        return host in self.fhir_trusted_hosts
 
 
 @lru_cache

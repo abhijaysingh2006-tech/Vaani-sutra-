@@ -10,6 +10,8 @@ import {
   Info,
   Mic,
   MicOff,
+  Pause,
+  Play,
   RotateCcw,
   Send,
   Settings,
@@ -18,7 +20,7 @@ import {
   Volume2,
   X,
 } from "lucide-react";
-import { api } from "../api";
+import { api, makeClientRequestId } from "../api";
 import { DigitalHumanAvatar } from "../components/DigitalHumanAvatar";
 import { BodyZoneId, InteractiveBodyMap } from "../components/InteractiveBodyMap";
 import { LANGUAGE_LIST, TRANSLATIONS } from "../i18n";
@@ -144,6 +146,16 @@ export const KioskPage: React.FC = () => {
   const [scanCount, setScanCount] = useState(0);
   const [isUploadingScan, setIsUploadingScan] = useState(false);
   const [wipeCountdown, setWipeCountdown] = useState<number>(5);
+  const [tokenPauseMaxSec, setTokenPauseMaxSec] = useState<number>(30);
+  const [wipePaused, setWipePaused] = useState<boolean>(false);
+  const [pauseUsedSec, setPauseUsedSec] = useState<number>(0);
+  const [submitConfirmed, setSubmitConfirmed] = useState<boolean>(false);
+  const [docPrefChosen, setDocPrefChosen] = useState<DoctorPreference | null>(null);
+  const [isOnline, setIsOnline] = useState<boolean>(
+    typeof navigator !== "undefined" ? navigator.onLine : true
+  );
+  const [retryAvailable, setRetryAvailable] = useState<boolean>(false);
+  const pendingRetryRef = useRef<(() => Promise<void>) | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const objectUrlsRef = useRef<string[]>([]);
 
@@ -227,6 +239,12 @@ export const KioskPage: React.FC = () => {
     setScanCount(0);
     setIsUploadingScan(false);
     setWipeCountdown(5);
+    setWipePaused(false);
+    setPauseUsedSec(0);
+    setSubmitConfirmed(false);
+    setDocPrefChosen(null);
+    setRetryAvailable(false);
+    pendingRetryRef.current = null;
     setAvatarState("idle");
     setDebugOverride(null);
     setForceSvgFallback(false);
@@ -294,22 +312,57 @@ export const KioskPage: React.FC = () => {
     return () => window.clearInterval(id);
   }, [step, wipePatientData]);
 
-  // 5s countdown on WIPE
+  // Fetch tokenPauseMaxSec from /api/health & listen for online/offline
+  useEffect(() => {
+    void api
+      .health()
+      .then((h) => {
+        if (typeof h.token_pause_max_sec === "number" && h.token_pause_max_sec > 0) {
+          setTokenPauseMaxSec(h.token_pause_max_sec);
+        }
+      })
+      .catch(() => {});
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
+
+  // 5s countdown on WIPE (supports Pause up to tokenPauseMaxSec)
   useEffect(() => {
     if (step !== "WIPE") return;
     setWipeCountdown(5);
+    setWipePaused(false);
+    setPauseUsedSec(0);
     const id = window.setInterval(() => {
-      setWipeCountdown((prev) => {
-        if (prev <= 1) {
-          window.clearInterval(id);
-          wipePatientData();
-          return 0;
+      setWipePaused((currentlyPaused) => {
+        if (currentlyPaused) {
+          setPauseUsedSec((used) => {
+            const nextUsed = used + 1;
+            if (nextUsed >= tokenPauseMaxSec) {
+              setWipePaused(false);
+            }
+            return nextUsed;
+          });
+          return true;
         }
-        return prev - 1;
+        setWipeCountdown((prev) => {
+          if (prev <= 1) {
+            window.clearInterval(id);
+            wipePatientData();
+            return 0;
+          }
+          return prev - 1;
+        });
+        return false;
       });
     }, 1000);
     return () => window.clearInterval(id);
-  }, [step, wipePatientData]);
+  }, [step, tokenPauseMaxSec, wipePatientData]);
 
   const speakAndShow = useCallback(
     async (
@@ -425,13 +478,19 @@ export const KioskPage: React.FC = () => {
       patientAge?: string;
       patientGender?: PatientGender;
       doctorPreference?: DoctorPreference;
+      clientRequestId?: string;
     }
   ) => {
     if (!sessionId || (!message.trim() && !extra) || isBusy) return;
     touchActivity();
+    const reqId = extra?.clientRequestId || makeClientRequestId();
+    if (extra?.doctorPreference) {
+      setDocPrefChosen(extra.doctorPreference);
+    }
     setIsBusy(true);
     setErrorMsg(null);
-    setTypedText("");
+    setRetryAvailable(false);
+    pendingRetryRef.current = null;
     setIsInputFocused(false);
     audioCtrlRef.current?.stopSpeaking();
     setAvatarState("thinking");
@@ -446,8 +505,9 @@ export const KioskPage: React.FC = () => {
         source,
         wasCorrection,
         bodyZones,
-        extra
+        { ...extra, clientRequestId: reqId }
       );
+      setTypedText("");
       setStage(res.stage);
       setQuickReplies(res.quick_replies || []);
       setInputType(res.input_type);
@@ -505,7 +565,10 @@ export const KioskPage: React.FC = () => {
     } catch (err) {
       setIsBusy(false);
       setAvatarState("idle");
-      setErrorMsg(err instanceof Error ? err.message : "Connection issue. Please try again.");
+      pendingRetryRef.current = () =>
+        handleSendPatientTurn(message, source, bodyZones, { ...extra, clientRequestId: reqId });
+      setRetryAvailable(true);
+      setErrorMsg(err instanceof Error ? err.message : t.networkRetryMessage);
     }
   };
 
@@ -591,40 +654,65 @@ export const KioskPage: React.FC = () => {
     await speakAndShow(t.correctionPrompt, language);
   };
 
-  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file || !sessionId) return;
-    touchActivity();
+  const uploadCompressedScan = async (compressedFile: File, reqId: string) => {
+    if (!sessionId) return;
     setIsUploadingScan(true);
     setErrorMsg(null);
+    setRetryAvailable(false);
+    pendingRetryRef.current = null;
     setAvatarState("thinking");
     try {
-      const compressed = await compressAndStripExif(file);
-      await api.uploadOcr(compressed, sessionId);
+      await api.uploadOcr(compressedFile, sessionId, reqId);
       setScanCount((c) => c + 1);
       setIsUploadingScan(false);
       setAvatarState("idle");
     } catch (err) {
       setIsUploadingScan(false);
       setAvatarState("idle");
+      pendingRetryRef.current = () => uploadCompressedScan(compressedFile, reqId);
+      setRetryAvailable(true);
+      setErrorMsg(err instanceof Error ? err.message : t.networkRetryMessage);
+    }
+  };
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !sessionId) return;
+    touchActivity();
+    const reqId = makeClientRequestId();
+    try {
+      const compressed = await compressAndStripExif(file);
+      await uploadCompressedScan(compressed, reqId);
+    } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Could not process image.");
     } finally {
       e.target.value = "";
     }
   };
 
-  const handleFinishScan = async () => {
+  const executeFinishScan = async (reqId: string) => {
     if (!sessionId || isUploadingScan) return;
     touchActivity();
     setIsBusy(true);
+    setErrorMsg(null);
+    setRetryAvailable(false);
+    pendingRetryRef.current = null;
     try {
-      await api.finishSession(sessionId);
-    } catch {
-      // ignore
+      await api.finishSession(sessionId, reqId);
+      setSubmitConfirmed(true);
+      setStep("WIPE");
+    } catch (err) {
+      pendingRetryRef.current = () => executeFinishScan(reqId);
+      setRetryAvailable(true);
+      setErrorMsg(err instanceof Error ? err.message : t.networkRetryMessage);
     } finally {
       setIsBusy(false);
     }
-    setStep("WIPE");
+  };
+
+  const handleFinishScan = async () => {
+    const reqId = makeClientRequestId();
+    await executeFinishScan(reqId);
   };
 
   const effectiveAvatarState: AvatarState = debugOverride ?? avatarState;
@@ -907,9 +995,22 @@ export const KioskPage: React.FC = () => {
               </div>
             )}
 
-            {errorMsg && (
-              <div className="text-xs sm:text-sm text-amber-100 bg-amber-950/80 border border-amber-400/50 px-3 py-1.5 rounded-xl">
-                {errorMsg}
+            {(errorMsg || retryAvailable) && (
+              <div
+                role="alert"
+                className="text-xs sm:text-sm text-amber-100 bg-amber-950/85 border border-amber-400/60 px-3.5 py-2 rounded-xl flex flex-wrap items-center justify-between gap-2"
+              >
+                <span>{!isOnline ? t.offlineNotice : retryAvailable ? t.networkRetryMessage : errorMsg}</span>
+                {retryAvailable && pendingRetryRef.current && (
+                  <button
+                    type="button"
+                    disabled={!isOnline || isBusy || isUploadingScan}
+                    onClick={() => void pendingRetryRef.current?.()}
+                    className="min-h-[36px] px-3.5 rounded-lg bg-[#0F766E] active:bg-teal-800 disabled:opacity-40 text-white text-xs font-semibold shrink-0"
+                  >
+                    {t.retryButton}
+                  </button>
+                )}
               </div>
             )}
 
@@ -1439,26 +1540,59 @@ export const KioskPage: React.FC = () => {
               </div>
             )}
 
-            {/* STEP 4: Wipe / Thank You */}
-            {step === "WIPE" && (
-              <div className="hud-glass rounded-2xl p-5 flex flex-col items-center gap-3 text-center">
-                <div className="text-lg sm:text-xl font-bold text-teal-300">{t.thankYouTitle}</div>
+            {/* STEP 4: Queue Token Handoff & Wipe (shown only after server-confirmed submit or red-flag alert) */}
+            {step === "WIPE" && (submitConfirmed || isAlert) && (
+              <div className="hud-glass rounded-2xl p-4 sm:p-5 flex flex-col items-center gap-2.5 text-center">
+                <div className="text-xs uppercase tracking-wider font-semibold text-teal-300">
+                  {t.tokenHandoffHeading}
+                </div>
                 {token && (
-                  <div className="text-sm font-semibold text-white">
-                    {t.tokenLabel}: <span className="text-teal-300">{token}</span>
+                  <div
+                    aria-label={token.split("").join(", ")}
+                    className="text-4xl sm:text-5xl font-extrabold text-white tracking-wider tabular-nums"
+                  >
+                    {token}
                   </div>
                 )}
-                <div className="text-sm text-slate-200">
-                  {t.thankYouSub} <span className="font-bold text-white">{wipeCountdown}</span> {t.seconds}
+                <div className="text-xs sm:text-sm font-medium text-teal-200">
+                  {docPrefChosen === "female"
+                    ? t.tokenPrefFemale
+                    : docPrefChosen === "male"
+                    ? t.tokenPrefMale
+                    : t.tokenPrefAny}
                 </div>
-                <button
-                  type="button"
-                  onClick={wipePatientData}
-                  className="min-h-[56px] px-6 rounded-xl bg-[#0F766E] active:bg-teal-800 text-white font-semibold inline-flex items-center gap-2"
-                >
-                  <span>{t.nextPatient}</span>
-                  <ChevronRight className="w-5 h-5" />
-                </button>
+                <div className="text-xs sm:text-sm text-slate-200 max-w-md">
+                  {t.tokenReassurance}
+                </div>
+                <div className="text-xs text-slate-300 tabular-nums">
+                  {t.thankYouSub} <span className="font-bold text-white">{wipeCountdown}</span> {t.seconds}
+                  {wipePaused && ` (${Math.max(0, tokenPauseMaxSec - pauseUsedSec)}s)`}
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                  <button
+                    type="button"
+                    disabled={pauseUsedSec >= tokenPauseMaxSec && !wipePaused}
+                    onClick={() => setWipePaused((p) => !p)}
+                    className="min-h-[56px] px-4 rounded-xl bg-slate-800/80 border border-white/25 text-white text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-40"
+                  >
+                    {wipePaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
+                    <span>
+                      {pauseUsedSec >= tokenPauseMaxSec && !wipePaused
+                        ? t.pausedCapReached
+                        : wipePaused
+                        ? t.resumeCountdown
+                        : t.pauseCountdown}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={wipePatientData}
+                    className="min-h-[56px] px-6 rounded-xl bg-[#0F766E] active:bg-teal-800 text-white font-semibold inline-flex items-center gap-2"
+                  >
+                    <span>{t.nextPatient}</span>
+                    <ChevronRight className="w-5 h-5" />
+                  </button>
+                </div>
               </div>
             )}
           </div>

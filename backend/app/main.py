@@ -3,12 +3,14 @@ import base64
 import hmac
 import json
 import logging
+import re
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 import httpx
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -19,7 +21,10 @@ from app.auth import (
     parse_signed_cookie_value,
     rate_limiter,
     require_doctor_auth,
+    require_doctor_claims,
+    validate_hpr_id,
 )
+from app.ayush_codebook import MAX_DUAL_CODES_PER_SESSION, load_ayush_codebook
 from app.clinical_logic import (
     BODY_ZONE_LABELS,
     compute_unresolved_questions,
@@ -34,7 +39,7 @@ from app.db import (
     VersionConflictError,
     broadcaster,
 )
-from app.fhir import build_fhir_bundle, export_fhir_bundle
+from app.fhir import build_abdm_document_bundle, build_fhir_bundle, export_fhir_bundle
 from app.gemini_service import extract_ocr_from_image, generate_chat_turn
 from app.intake_parsers import (
     INTAKE_PROMPTS,
@@ -57,6 +62,7 @@ from app.schemas import (
     ConfirmSessionRequest,
     DoctorLoginRequest,
     FhirExportRequest,
+    FinishSessionRequest,
     OcrItemPatchRequest,
     OcrResponse,
     ProvenanceItem,
@@ -66,6 +72,7 @@ from app.schemas import (
     TriageEvaluateRequest,
     UnresolvedPatchRequest,
 )
+from app.vital_rules import validate_vitals_dict
 from app.triage import TRIAGE_RULES_VERSION, TriageEvaluationResult, evaluate_triage
 from app.tts_service import SARVAM_LANG_MAP, tts_cache
 
@@ -148,10 +155,12 @@ def health_check() -> dict[str, Any]:
             "supabase": s.use_supabase,
             "fhir_base_url": s.fhir_base_url,
             "is_public_fhir": s.is_public_fhir,
+            "is_trusted_fhir_host": s.is_trusted_fhir_host,
             "demo_mode": s.demo_mode,
         },
         "triage_rules_version": TRIAGE_RULES_VERSION,
         "retention_hours": s.retention_hours,
+        "token_pause_max_sec": s.token_pause_max_sec,
     }
 
 
@@ -163,15 +172,14 @@ def doctor_login(body: DoctorLoginRequest, request: Request, response: Response)
     client_ip = request.client.host if request.client else "unknown"
     login_rate_limiter.check_allowed(client_ip)
 
-    doc_name = body.doctor_name.strip()
-    if not doc_name:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Doctor name is required")
+    doc_name = (body.doctor_name or "").strip()
+    hpr_val = validate_hpr_id(body.hpr_id)
     if not hmac.compare_digest(body.access_code.encode("utf-8"), s.doctor_access_code.encode("utf-8")):
         login_rate_limiter.record_failure(client_ip)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid access code")
 
     login_rate_limiter.record_success(client_ip)
-    cookie_val = create_signed_cookie_value(doctor_name=doc_name)
+    cookie_val = create_signed_cookie_value(doctor_name=doc_name, hpr_id=hpr_val)
     response.set_cookie(
         key=COOKIE_NAME,
         value=cookie_val,
@@ -180,13 +188,13 @@ def doctor_login(body: DoctorLoginRequest, request: Request, response: Response)
         max_age=86400,
         path="/",
     )
-    return {"authenticated": True, "doctor_name": doc_name}
+    return {"authenticated": True, "doctor_name": doc_name or None, "hpr_id": hpr_val}
 
 
 @app.post("/api/auth/logout")
 def doctor_logout(response: Response) -> dict[str, Any]:
     response.delete_cookie(key=COOKIE_NAME, path="/")
-    return {"authenticated": False, "doctor_name": None}
+    return {"authenticated": False, "doctor_name": None, "hpr_id": None}
 
 
 @app.get("/api/auth/me")
@@ -199,12 +207,15 @@ def doctor_auth_status(request: Request) -> dict[str, Any]:
         "allow_sample_data": s.allow_sample_data,
         "demo_mode": s.demo_mode,
         "is_public_fhir": s.is_public_fhir,
+        "is_trusted_fhir_host": s.is_trusted_fhir_host,
+        "require_signer_name": s.require_signer_name,
     }
     if not parsed:
-        return {"authenticated": False, "doctor_name": None, **base}
+        return {"authenticated": False, "doctor_name": None, "hpr_id": None, **base}
     return {
         "authenticated": True,
-        "doctor_name": parsed["doctor_name"],
+        "doctor_name": parsed["doctor_name"] or None,
+        "hpr_id": parsed["hpr_id"] or None,
         **base,
     }
 
@@ -291,12 +302,100 @@ def get_session(session_id: str, _doctor: str = Depends(require_doctor_auth)) ->
     return session
 
 
+_ABHA_ADDRESS_RE = re.compile(r"^[a-z0-9._]{4,}@[a-z]{2,}$", re.IGNORECASE)
+
+
+def _validate_client_request_id(req_id: Optional[str]) -> Optional[str]:
+    if req_id is None:
+        return None
+    cleaned = req_id.strip()
+    if not cleaned or len(cleaned) > 64:
+        raise HTTPException(status_code=422, detail={"detail": "invalid_request_id", "code": "invalid_request_id"})
+    try:
+        uuid.UUID(cleaned)
+    except ValueError:
+        raise HTTPException(status_code=422, detail={"detail": "invalid_request_id", "code": "invalid_request_id"})
+    return cleaned
+
+
+@app.get("/api/ayush-codes/status")
+def ayush_codes_status(_doctor: str = Depends(require_doctor_auth)) -> dict[str, Any]:
+    return load_ayush_codebook().status()
+
+
+@app.get("/api/ayush-codes")
+def search_ayush_codes(
+    q: str = Query(..., min_length=2, max_length=100),
+    _doctor: str = Depends(require_doctor_auth),
+) -> list[dict[str, Any]]:
+    return load_ayush_codebook().search(q, limit=20)
+
+
 @app.patch("/api/sessions/{session_id}", response_model=SessionOut)
 async def patch_session(
     session_id: str,
     body: SessionPatchRequest,
     _doctor: str = Depends(require_doctor_auth),
 ) -> SessionOut:
+    dual_codes_payload: Optional[list[dict[str, Any]]] = None
+    if body.dual_codes is not None:
+        if len(body.dual_codes) > MAX_DUAL_CODES_PER_SESSION:
+            raise HTTPException(
+                status_code=422,
+                detail=f"At most {MAX_DUAL_CODES_PER_SESSION} clinical codes allowed per session.",
+            )
+        cb = load_ayush_codebook()
+        if not cb.loaded:
+            raise HTTPException(
+                status_code=422,
+                detail={"detail": "Ayush codebook is not loaded", "code": "unknown_code"},
+            )
+        seen_nc: set[str] = set()
+        dual_codes_payload = []
+        for item in body.dual_codes:
+            nc = item.namaste_code.strip()
+            if nc in seen_nc:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"detail": f"Duplicate NAMASTE code: {nc}", "code": "duplicate_code"},
+                )
+            seen_nc.add(nc)
+            entry = cb.get_entry(nc)
+            if not entry:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"detail": f"Unknown NAMASTE code: {nc}", "code": "unknown_code"},
+                )
+            if item.tm2_code is not None and (entry.get("tm2_code") or None) != item.tm2_code:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"detail": f"Mismatched TM2 code for {nc}", "code": "unknown_code"},
+                )
+            dual_codes_payload.append({"namaste_code": nc, "tm2_code": entry.get("tm2_code")})
+
+    abha_set = "abha_address" in body.model_fields_set
+    abha_val: Optional[str] = None
+    if abha_set:
+        raw_abha = (body.abha_address or "").strip()
+        if raw_abha:
+            if not _ABHA_ADDRESS_RE.match(raw_abha):
+                raise HTTPException(
+                    status_code=422,
+                    detail="Invalid ABHA address format (expected e.g. name@abdm).",
+                )
+            abha_val = raw_abha.lower()
+
+    vitals_payload: Optional[dict[str, Any]] = None
+    if body.vitals is not None:
+        vitals_payload = body.vitals.model_dump(exclude={"recorded_at"})
+        v_errs = validate_vitals_dict(vitals_payload)
+        if v_errs:
+            field_name, msg = v_errs[0]
+            raise HTTPException(
+                status_code=422,
+                detail={"detail": msg, "field": field_name},
+            )
+
     try:
         updated = store.patch_session(
             session_id=session_id,
@@ -306,6 +405,10 @@ async def patch_session(
             ocr=body.ocr_json,
             red_flag=body.red_flag,
             red_flag_reason=body.red_flag_reason,
+            dual_codes=dual_codes_payload,
+            abha_address=abha_val,
+            abha_address_set=abha_set,
+            vitals=vitals_payload,
         )
     except KeyError:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -317,7 +420,8 @@ async def patch_session(
             content={"detail": "version_conflict", "code": "version_conflict", "latest": exc.latest.model_dump()},
         )
 
-    await broadcaster.publish("session_updated", session_id)
+    has_active_vital_rf = any(vf.get("status") == "active" for vf in (updated.vital_flags_json or []))
+    await broadcaster.publish("red_flag" if (vitals_payload is not None and updated.red_flag and has_active_vital_rf) else "session_updated", session_id)
     return updated
 
 
@@ -332,11 +436,23 @@ async def confirm_session(session_id: str, body: ConfirmSessionRequest) -> Sessi
 
 
 @app.post("/api/sessions/{session_id}/finish", response_model=SessionOut)
-async def finish_session(session_id: str) -> SessionOut:
+async def finish_session(
+    session_id: str,
+    body: Optional[FinishSessionRequest] = None,
+) -> SessionOut:
+    req_id = _validate_client_request_id(body.client_request_id if body else None)
+    if req_id:
+        existing_ledger = store.get_ledger_entry(session_id, req_id)
+        if existing_ledger:
+            existing_sess = store.get_session(session_id)
+            if existing_sess:
+                return existing_sess
     try:
         updated = store.finish_session(session_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="Session not found")
+    if req_id:
+        store.save_ledger_entry(session_id, req_id, "finish", {"session_id": session_id})
     await broadcaster.publish("session_updated", session_id)
     logger.info("Finished session id=%s status=%s", updated.id, updated.status)
     return updated
@@ -428,13 +544,20 @@ async def patch_ocr_item(
 async def approve_session(
     session_id: str,
     body: ApproveSessionRequest,
-    doctor_name: str = Depends(require_doctor_auth),
+    claims: dict[str, str] = Depends(require_doctor_claims),
 ) -> SessionOut:
+    s = get_settings()
+    raw_name = body.signer_name if body.signer_name is not None else body.doctor_name
+    resolved_name = (raw_name or "").strip() or claims.get("doctor_name") or None
+    resolved_hpr = validate_hpr_id(body.signer_hpr_id) or claims.get("hpr_id") or None
     try:
         approved = store.approve_session(
             session_id=session_id,
-            doctor_name=doctor_name,
+            doctor_name=resolved_name,
             expected_version=body.version,
+            signer_name=resolved_name,
+            signer_hpr_id=resolved_hpr,
+            require_signer_name=s.require_signer_name,
         )
     except KeyError:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -507,6 +630,7 @@ async def triage_evaluate_endpoint(request: Request, body: TriageEvaluateRequest
 @app.post("/api/chat", response_model=ChatResponse)
 async def chat_turn(request: Request, body: ChatRequest) -> ChatResponse:
     rate_limiter.check(request, "chat")
+    req_id = _validate_client_request_id(body.client_request_id)
 
     state = store.get_internal_state(body.session_id)
     if not state:
@@ -516,6 +640,30 @@ async def chat_turn(request: Request, body: ChatRequest) -> ChatResponse:
     if session.status in ("approved", "exported"):
         raise HTTPException(status_code=409, detail="already_signed")
     history: list[dict[str, Any]] = state["history"]
+
+    if req_id:
+        ledger = store.get_ledger_entry(body.session_id, req_id)
+        if ledger:
+            ref = ledger["ref_ids"]
+            u_id_ref = ref.get("utterance_id")
+            a_id_ref = ref.get("assistant_id")
+            a_msg = next((h for h in reversed(history) if h.get("id") == a_id_ref), None)
+            reply_txt = (a_msg or {}).get("text") or INTAKE_PROMPTS.get(body.language, INTAKE_PROMPTS["en"]).get(
+                session.intake_stage or "chief_complaint_open", ""
+            )
+            return ChatResponse(
+                reply_text=reply_txt,
+                quick_replies=ref.get("quick_replies", []),
+                input_type=ref.get("input_type", "chips"),
+                stage=state["stage"],
+                is_complete=state["stage"] == "READY_FOR_SUMMARY",
+                red_flag=session.red_flag,
+                red_flag_reason=session.red_flag_reason,
+                structured_summary=session.summary_json,
+                utterance_id=u_id_ref,
+                unresolved_questions=state["unresolved"],
+                intake_stage=session.intake_stage,
+            )
     prov_store: dict[str, Any] = state["provenance"]
     existing_unresolved = state["unresolved"]
     triage_audit: list[dict[str, Any]] = state["triage_audit"]
@@ -919,6 +1067,18 @@ async def chat_turn(request: Request, body: ChatRequest) -> ChatResponse:
         body_map_used=new_body_map_used,
         site_locked=new_site_locked,
     )
+    if req_id:
+        store.save_ledger_entry(
+            body.session_id,
+            req_id,
+            "chat",
+            {
+                "utterance_id": u_id,
+                "assistant_id": a_id,
+                "input_type": resp.input_type,
+                "quick_replies": resp.quick_replies,
+            },
+        )
     await broadcaster.publish("red_flag" if resp.red_flag else "session_updated", body.session_id)
     logger.info("Chat turn session=%s turn=%d stage=%s red_flag=%s", body.session_id, turn_count, resp.stage, resp.red_flag)
 
@@ -936,8 +1096,17 @@ async def ocr_upload(
     request: Request,
     file: UploadFile = File(...),
     session_id: Optional[str] = Form(default=None),
+    client_request_id: Optional[str] = Form(default=None),
 ) -> OcrResponse:
     rate_limiter.check(request, "ocr")
+    req_id = _validate_client_request_id(client_request_id)
+
+    if session_id and req_id:
+        ledger = store.get_ledger_entry(session_id, req_id)
+        if ledger:
+            existing_sess = store.get_session(session_id)
+            if existing_sess:
+                return existing_sess.ocr_json
 
     if file.content_type not in ALLOWED_IMAGE_TYPES:
         raise HTTPException(status_code=400, detail="Unsupported image type. Use JPEG, PNG, or WEBP.")
@@ -952,6 +1121,13 @@ async def ocr_upload(
     if session_id:
         try:
             updated = store.append_ocr(session_id, result)
+            if req_id:
+                store.save_ledger_entry(
+                    session_id,
+                    req_id,
+                    "ocr",
+                    {"doc_count": len(updated.ocr_json.documents)},
+                )
             await broadcaster.publish("session_updated", session_id)
             logger.info("OCR attached to session=%s docs=%d", session_id, len(result.documents))
             return updated.ocr_json
@@ -1063,14 +1239,28 @@ async def export_fhir(
         )
 
     s = get_settings()
-    if s.is_public_fhir and not body.confirm_public_sandbox:
+    if not body.dry_run and s.is_public_fhir and not body.confirm_public_sandbox:
         raise HTTPException(
             status_code=400,
             detail="Public FHIR sandbox (hapi.fhir.org) requires explicit confirmation for demo-only data.",
         )
 
-    bundle, ocr_items_excluded = build_fhir_bundle(session)
+    effective_include_abha = bool(body.include_abha and s.is_trusted_fhir_host)
+    bundle, ocr_items_excluded = build_fhir_bundle(session, include_abha=effective_include_abha)
+    document_bundle = build_abdm_document_bundle(bundle, session)
+    if body.dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "include_abha_applied": effective_include_abha,
+            "ocr_items_excluded": ocr_items_excluded,
+            "bundle": bundle,
+            "document_bundle": document_bundle,
+        }
+
     result = await export_fhir_bundle(bundle, ocr_items_excluded)
+    result["document_bundle"] = document_bundle
+    result["include_abha_applied"] = effective_include_abha
     if result.get("ok"):
         store.mark_exported(session_id, result["bundle_id"], bundle)
         await broadcaster.publish("session_exported", session_id)

@@ -96,5 +96,17 @@
   "ageGroupAria": "उम्र श्रेणी विकल्प",
   "genderGroupAria": "लिंग विकल्प",
   "docPrefGroupAria": "डॉक्टर वरीयता विकल्प",
-  "chiefComplaintOpen": "आज आपको क्या मुख्य परेशानी हो रही है?"
+  "chiefComplaintOpen": "आज आपको क्या मुख्य परेशानी हो रही है?",
+  "tokenHandoffHeading": "आपका टोकन नंबर",
+  "tokenReassurance": "कृपया प्रतीक्षा क्षेत्र में जाएं। आपका विवरण डॉक्टर को भेज दिया गया है।",
+  "tokenPrefFemale": "डॉक्टर वरीयता दर्ज: महिला डॉक्टर",
+  "tokenPrefMale": "डॉक्टर वरीयता दर्ज: पुरुष डॉक्टर",
+  "tokenPrefAny": "डॉक्टर वरीयता दर्ज: कोई वरीयता नहीं",
+  "pauseCountdown": "रोकें",
+  "resumeCountdown": "जारी रखें",
+  "pausedCapReached": "अधिकतम रोक समाप्त",
+  "networkRetryMessage": "नेटवर्क बाधित हुआ। आपके उत्तर इस स्क्रीन पर सुरक्षित हैं।",
+  "retryButton": "पुनः प्रयास करें",
+  "offlineNotice": "इंटरनेट बंद है। कनेक्शन की प्रतीक्षा है…",
+  "micStopButton": "रोकें"
 }

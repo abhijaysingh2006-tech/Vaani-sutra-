@@ -1,0 +1,14 @@
+# Curated NAMASTE Sanskrit terms for Vaani Sutra (one per line).
+# To resolve an ambiguous match, append: | <NAMASTE_CODE>
+Jwara
+Kasa
+Shwasa
+Amlapitta
+Sandhivata
+Prameha
+Shirahshoola
+Atisara
+Anidra
+Raktapitta
+Vatarakta
+Hridroga

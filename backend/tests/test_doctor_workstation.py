@@ -132,6 +132,8 @@ def test_sign_blockers_and_signed_lock_and_deterministic_hash():
             acknowledged_at=s_obj.acknowledged_at,
             version=s_obj.version,
             approved_at=s_obj.approved_at,
+            signed_by_name=s_obj.signed_by_name,
+            signed_by_hpr_id=s_obj.signed_by_hpr_id,
         )
         assert recomputed == signed["content_hash"]
 

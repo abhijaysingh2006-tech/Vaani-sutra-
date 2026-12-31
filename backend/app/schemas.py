@@ -91,6 +91,15 @@ class UnresolvedQuestion(BaseModel):
     resolved_at: Optional[str] = None
 
 
+class VitalsData(BaseModel):
+    bp_systolic: Optional[int] = None
+    bp_diastolic: Optional[int] = None
+    spo2: Optional[int] = None
+    pulse_bpm: Optional[int] = None
+    temp_c: Optional[float] = None
+    recorded_at: Optional[str] = None
+
+
 class ChatRequest(BaseModel):
     session_id: str = Field(..., min_length=1, max_length=128)
     language: LanguageCode = "en"
@@ -103,6 +112,7 @@ class ChatRequest(BaseModel):
     doctor_preference: Optional[DoctorPreference] = None
     body_zones: Optional[list[str]] = None
     is_correction: bool = False
+    client_request_id: Optional[str] = Field(default=None, max_length=128)
 
 
 class GeminiChatResponse(BaseModel):
@@ -209,6 +219,20 @@ class SessionCreateRequest(BaseModel):
     intake_stage: Optional[IntakeStage] = None
 
 
+class DualCodeRef(BaseModel):
+    namaste_code: str = Field(..., min_length=1, max_length=64)
+    tm2_code: Optional[str] = Field(default=None, max_length=64)
+
+
+class DualCodeResolved(BaseModel):
+    namaste_code: str
+    namaste_term_sa: str = ""
+    namaste_term_en: str = ""
+    tm2_code: Optional[str] = None
+    tm2_title: Optional[str] = None
+    source: Optional[str] = None
+
+
 class SessionPatchRequest(BaseModel):
     version: int
     status: Optional[SessionStatus] = None
@@ -216,10 +240,19 @@ class SessionPatchRequest(BaseModel):
     ocr_json: Optional[OcrResponse] = None
     red_flag: Optional[bool] = None
     red_flag_reason: Optional[str] = None
+    dual_codes: Optional[list[DualCodeRef]] = None
+    abha_address: Optional[str] = Field(default=None, max_length=120)
+    vitals: Optional[VitalsData] = None
+
+
+class FinishSessionRequest(BaseModel):
+    client_request_id: Optional[str] = Field(default=None, max_length=128)
 
 
 class ApproveSessionRequest(BaseModel):
     doctor_name: Optional[str] = Field(default=None, max_length=120)
+    signer_name: Optional[str] = Field(default=None, max_length=120)
+    signer_hpr_id: Optional[str] = Field(default=None, max_length=40)
     version: Optional[int] = None
 
 
@@ -274,6 +307,14 @@ class SessionOut(BaseModel):
     updated_at: str
     approved_by: Optional[str] = None
     approved_at: Optional[str] = None
+    signed_by_name: Optional[str] = None
+    signed_by_hpr_id: Optional[str] = None
+    dual_codes_json: list[DualCodeRef] = Field(default_factory=list)
+    dual_codes_resolved: list[DualCodeResolved] = Field(default_factory=list)
+    codebook_version: Optional[str] = None
+    abha_address: Optional[str] = None
+    vitals_json: Optional[VitalsData] = None
+    vital_flags_json: list[dict[str, Any]] = Field(default_factory=list)
     turn_count: int = 0
     content_hash: Optional[str] = None
     fhir_bundle_id: Optional[str] = None
@@ -288,9 +329,12 @@ class SessionOut(BaseModel):
 
 
 class DoctorLoginRequest(BaseModel):
-    doctor_name: str = Field(..., min_length=1, max_length=120)
+    doctor_name: Optional[str] = Field(default=None, max_length=120)
+    hpr_id: Optional[str] = Field(default=None, max_length=40)
     access_code: str = Field(..., min_length=1, max_length=128)
 
 
 class FhirExportRequest(BaseModel):
     confirm_public_sandbox: bool = False
+    include_abha: bool = False
+    dry_run: bool = False
