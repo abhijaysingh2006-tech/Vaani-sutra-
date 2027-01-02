@@ -1,6 +1,128 @@
 {
-  "codebook_loaded": false,
-  "codebook_version": null,
-  "source": null,
-  "entries": []
+  "codebook_loaded": true,
+  "codebook_version": "534a31e0ebe14826",
+  "entries": [
+    {
+      "definition_short": "vitiated vāta in sandhi",
+      "namaste_code": "AAE-16",
+      "namaste_term_devanagari": "सन्धिगतवातः",
+      "namaste_term_en": null,
+      "namaste_term_sa": "sandhigatavātaḥ",
+      "source": "namaste_ayurveda.csv",
+      "tm2_code": null,
+      "tm2_title": null
+    },
+    {
+      "definition_short": "cough/tussis",
+      "namaste_code": "EA-3",
+      "namaste_term_devanagari": "कासः",
+      "namaste_term_en": null,
+      "namaste_term_sa": "kāsaḥ",
+      "source": "namaste_ayurveda.csv",
+      "tm2_code": null,
+      "tm2_title": null
+    },
+    {
+      "definition_short": "dyspnoea",
+      "namaste_code": "EA-4",
+      "namaste_term_devanagari": "श्वासः",
+      "namaste_term_en": null,
+      "namaste_term_sa": "śvāsaḥ",
+      "source": "namaste_ayurveda.csv",
+      "tm2_code": null,
+      "tm2_title": null
+    },
+    {
+      "definition_short": "diarrhoea",
+      "namaste_code": "EB-2",
+      "namaste_term_devanagari": "अतिसारः",
+      "namaste_term_en": null,
+      "namaste_term_sa": "atisāraḥ",
+      "source": "namaste_ayurveda.csv",
+      "tm2_code": null,
+      "tm2_title": null
+    },
+    {
+      "definition_short": "hyperacidity",
+      "namaste_code": "EB-4",
+      "namaste_term_devanagari": "अम्लपित्तम्",
+      "namaste_term_en": null,
+      "namaste_term_sa": "amlapittam",
+      "source": "namaste_ayurveda.csv",
+      "tm2_code": null,
+      "tm2_title": null
+    },
+    {
+      "definition_short": "heart disease",
+      "namaste_code": "EC-2",
+      "namaste_term_devanagari": "हृद्रोगः",
+      "namaste_term_en": null,
+      "namaste_term_sa": "hr̥drōgaḥ",
+      "source": "namaste_ayurveda.csv",
+      "tm2_code": null,
+      "tm2_title": null
+    },
+    {
+      "definition_short": "fever",
+      "namaste_code": "EC-3",
+      "namaste_term_devanagari": "ज्वरः",
+      "namaste_term_en": null,
+      "namaste_term_sa": "jvaraḥ",
+      "source": "namaste_ayurveda.csv",
+      "tm2_code": null,
+      "tm2_title": null
+    },
+    {
+      "definition_short": "epistaxis/bleeding disorder",
+      "namaste_code": "ED-7",
+      "namaste_term_devanagari": "रक्तपित्तम्",
+      "namaste_term_en": null,
+      "namaste_term_sa": "raktapittam",
+      "source": "namaste_ayurveda.csv",
+      "tm2_code": null,
+      "tm2_title": null
+    },
+    {
+      "definition_short": "rheumatism due to rakta",
+      "namaste_code": "ED-8",
+      "namaste_term_devanagari": "वातरक्तम्",
+      "namaste_term_en": null,
+      "namaste_term_sa": "vātaraktam",
+      "source": "namaste_ayurveda.csv",
+      "tm2_code": null,
+      "tm2_title": null
+    },
+    {
+      "definition_short": "diabetes mellitus",
+      "namaste_code": "EF-2",
+      "namaste_term_devanagari": "प्रमेहः",
+      "namaste_term_en": null,
+      "namaste_term_sa": "pramēhaḥ",
+      "source": "namaste_ayurveda.csv",
+      "tm2_code": null,
+      "tm2_title": null
+    },
+    {
+      "definition_short": "disorders of head/cephalalgia",
+      "namaste_code": "F",
+      "namaste_term_devanagari": "शिरोरोगः/शिरःशूल/शिरस्ताप/शिरोभिताप",
+      "namaste_term_en": null,
+      "namaste_term_sa": "śirōrōgaḥ/śiraḥśūla/śirastāpa/śirōbhitāpa",
+      "source": "namaste_ayurveda.csv",
+      "tm2_code": null,
+      "tm2_title": null
+    },
+    {
+      "definition_short": "loss of sleep (insomnia)",
+      "namaste_code": "RA-1",
+      "namaste_term_devanagari": "निद्रानाशः/अस्वप्नः",
+      "namaste_term_en": null,
+      "namaste_term_sa": "nidrānāśaḥ/asvapnaḥ",
+      "source": "namaste_ayurveda.csv",
+      "tm2_code": null,
+      "tm2_title": null
+    }
+  ],
+  "note": "Generated deterministically from official NAMASTE export and curated_terms.txt.",
+  "source": "namaste_ayurveda.csv"
 }

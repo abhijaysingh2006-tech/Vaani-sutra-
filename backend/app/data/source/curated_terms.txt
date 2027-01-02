@@ -3,12 +3,12 @@
 Jwara
 Kasa
 Shwasa
-Amlapitta
-Sandhivata
+Amlapitta = EB-4
+Sandhivata = AAE-16
 Prameha
-Shirahshoola
+Shirahshoola = F
 Atisara
-Anidra
-Raktapitta
-Vatarakta
+Anidra = RA-1
+Raktapitta = ED-7
+Vatarakta = ED-8
 Hridroga

@@ -51,17 +51,17 @@ def test_build_ayush_codebook_matched_unmatched_ambiguous_and_empty(tmp_path):
     csv_file.write_text(
         "namaste_code,namaste_term_sa,namaste_term_en,tm2_code,tm2_title\n"
         "TEST-0001,Jwara,Fever,TM2-TEST-1,Fever pattern (TM2)\n"
-        "TEST-0002,Āmlapitta,Hyperacidity,,\n"
+        "TEST-0002,Amlapitta,Hyperacidity,,\n"
         "TEST-0003,Amlapitta,Acid reflux,,\n",
         encoding="utf-8",
     )
-    rep = mod.build_codebook(source_dir=src_dir, curated_path=curated, output_path=out_path)
+    rep = mod.build_codebook(source_dir=src_dir, curated_path=curated, output_path=out_path, report_path=None)
     assert rep["status"] == "built"
     assert len(rep["matched"]) == 1
-    assert rep["unmatched"] == ["UnmatchedTerm"]
+    assert len(rep["unmatched"]) == 1 and rep["unmatched"][0]["term"] == "UnmatchedTerm"
     assert len(rep["ambiguous"]) == 1
     assert rep["ambiguous"][0]["term"] == "Amlapitta"
-    assert set(rep["ambiguous"][0]["codes"]) == {"TEST-0002", "TEST-0003"}
+    assert {c["namaste_code"] for c in rep["ambiguous"][0]["candidates"]} == {"TEST-0002", "TEST-0003"}
     # Never auto-picks ambiguous
     built = json.loads(out_path.read_text(encoding="utf-8"))
     assert len(built["entries"]) == 1
@@ -233,4 +233,113 @@ def test_ayush_codebook_search_patch_lock_and_fhir(tmp_path, monkeypatch):
         monkeypatch.delenv("AYUSH_CODEBOOK_PATH", raising=False)
         monkeypatch.delenv("FHIR_BASE_URL", raising=False)
         monkeypatch.delenv("FHIR_TRUSTED_HOSTS", raising=False)
+        get_settings.cache_clear()
+
+
+def test_build_is_deterministic_no_timestamp(tmp_path):
+    mod = _load_build_script()
+    src_dir = tmp_path / "source"
+    src_dir.mkdir()
+    curated = src_dir / "curated_terms.txt"
+    curated.write_text("Jwara\n", encoding="utf-8")
+    csv_file = src_dir / "namaste_test.csv"
+    csv_file.write_text(
+        "NAMC_CODE,NAMC_term,NAMC _term_diacritical\n"
+        "TEST-0001,JWARAH,jvaraḥ\n",
+        encoding="utf-8",
+    )
+    out1 = tmp_path / "out1.json"
+    out2 = tmp_path / "out2.json"
+    mod.build_codebook(source_dir=src_dir, curated_path=curated, output_path=out1, report_path=None)
+    mod.build_codebook(source_dir=src_dir, curated_path=curated, output_path=out2, report_path=None)
+    b1 = out1.read_bytes()
+    b2 = out2.read_bytes()
+    assert b1 == b2
+    parsed = json.loads(b1.decode("utf-8"))
+    assert "timestamp" not in parsed and "generated_at" not in parsed
+
+
+def test_minimal_codebook_and_null_english_fallback(tmp_path, monkeypatch):
+    cb_path = tmp_path / "minimal_codebook.json"
+    cb_path.write_text(
+        json.dumps(
+            {
+                "codebook_loaded": True,
+                "codebook_version": "min-v1",
+                "entries": [
+                    {
+                        "namaste_code": "TEST-MIN-1",
+                        "namaste_term_sa": "jvaraḥ",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AYUSH_CODEBOOK_PATH", str(cb_path))
+    get_settings.cache_clear()
+    try:
+        with TestClient(app) as client:
+            _login_doctor(client)
+            srch = client.get("/api/ayush-codes", params={"q": "Jwara"})
+            assert srch.status_code == 200
+            assert len(srch.json()) == 1
+            assert srch.json()[0]["namaste_code"] == "TEST-MIN-1"
+            assert srch.json()[0]["namaste_term_en"] is None
+
+            sess = client.post("/api/sessions", json={"language": "en", "mode": "Ayurveda", "consent_version": "DPDP-2026-v1"}).json()
+            sid = sess["id"]
+            fin = client.post(f"/api/sessions/{sid}/finish").json()
+            patched = client.patch(
+                f"/api/sessions/{sid}",
+                json={"version": fin["version"], "dual_codes": [{"namaste_code": "TEST-MIN-1"}]},
+            ).json()
+            signed = client.post(f"/api/sessions/{sid}/approve", json={"version": patched["version"]}).json()
+            exp = client.post(
+                f"/api/fhir/export/{sid}",
+                json={"confirm_public_sandbox": True, "dry_run": True},
+            ).json()
+            dual_cond = next(
+                e["resource"]
+                for e in exp["bundle"]["entry"]
+                if e["resource"]["resourceType"] == "Condition" and e["resource"]["code"].get("coding")
+            )
+            assert dual_cond["code"]["text"] == "jvaraḥ"
+    finally:
+        monkeypatch.delenv("AYUSH_CODEBOOK_PATH", raising=False)
+        get_settings.cache_clear()
+
+
+def test_definition_short_search_is_lowest_ranked(tmp_path, monkeypatch):
+    cb_path = tmp_path / "rank_codebook.json"
+    cb_path.write_text(
+        json.dumps(
+            {
+                "codebook_loaded": True,
+                "codebook_version": "rank-v1",
+                "entries": [
+                    {
+                        "namaste_code": "TEST-DEF",
+                        "namaste_term_sa": "nidrānāśaḥ",
+                        "definition_short": "loss of sleep (insomnia)",
+                    },
+                    {
+                        "namaste_code": "TEST-TERM",
+                        "namaste_term_sa": "insomnia-like",
+                        "definition_short": "other",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AYUSH_CODEBOOK_PATH", str(cb_path))
+    get_settings.cache_clear()
+    try:
+        with TestClient(app) as client:
+            _login_doctor(client)
+            res = client.get("/api/ayush-codes", params={"q": "insomnia"}).json()
+            assert [r["namaste_code"] for r in res] == ["TEST-TERM", "TEST-DEF"]
+    finally:
+        monkeypatch.delenv("AYUSH_CODEBOOK_PATH", raising=False)
         get_settings.cache_clear()

@@ -227,7 +227,9 @@ export const DoctorDashboardPage: React.FC = () => {
     Array<{
       namaste_code: string;
       namaste_term_sa: string;
-      namaste_term_en: string;
+      namaste_term_devanagari?: string | null;
+      namaste_term_en?: string | null;
+      definition_short?: string | null;
       tm2_code?: string | null;
       tm2_title?: string | null;
     }>

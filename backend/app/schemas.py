@@ -227,7 +227,9 @@ class DualCodeRef(BaseModel):
 class DualCodeResolved(BaseModel):
     namaste_code: str
     namaste_term_sa: str = ""
-    namaste_term_en: str = ""
+    namaste_term_devanagari: Optional[str] = None
+    namaste_term_en: Optional[str] = None
+    definition_short: Optional[str] = None
     tm2_code: Optional[str] = None
     tm2_title: Optional[str] = None
     source: Optional[str] = None
